@@ -1,0 +1,8 @@
+Series RLC band-pass with a phase-shifted source, 5.03 kHz centre
+V1 in 0 DC 2 AC 1 45
+R1 in a 10
+L1 a b 10m
+C1 b out 100n
+R2 out 0 50
+.ac oct 8 100 100k
+.end

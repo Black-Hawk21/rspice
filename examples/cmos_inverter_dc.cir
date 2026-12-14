@@ -1,0 +1,9 @@
+CMOS inverter transfer curve
+VDD vdd 0 5
+VIN in 0 0
+MP out in vdd vdd pm L=1u W=20u
+MN out in 0 0 nm L=1u W=10u
+.model nm NMOS(VTO=0.7 KP=110u GAMMA=0.4 LAMBDA=0.04 PHI=0.7)
+.model pm PMOS(VTO=-0.8 KP=50u GAMMA=0.5 LAMBDA=0.05 PHI=0.7)
+.dc VIN 0 5 0.01
+.end

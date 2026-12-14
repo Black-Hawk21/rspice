@@ -1,0 +1,11 @@
+JFET output curves: NJF with doping tail B, area and RD/RS; PJF with M=2
+VDS d 0 0
+VGS g 0 0
+J1 d g 0 jn area=2
+EDP dp 0 d 0 -1
+EGP gp 0 g 0 -1
+J2 dp gp 0 jp m=2
+.model jn NJF(vto=-2 beta=1.3e-3 lambda=0.02 b=0.8 is=1e-14 rd=10 rs=8 pb=0.9)
+.model jp PJF(vto=-1.5 beta=0.8e-3 lambda=0.03 is=2e-14)
+.dc VDS -0.3 10 0.1 VGS -2.5 0 0.5
+.end

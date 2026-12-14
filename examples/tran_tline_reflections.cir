@@ -1,0 +1,7 @@
+Lossless line, mismatched load: reflections
+V1 in 0 PULSE(0 1 0.5n 0.1n 0.1n 3n 10n)
+Rs in a 25
+T1 a 0 b 0 Z0=50 TD=1n
+Rl b 0 200
+.tran 0.01n 12n
+.end

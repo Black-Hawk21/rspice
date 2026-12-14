@@ -1,0 +1,12 @@
+Lines at DC: a floating differential line and a sweep
+V1 in 0 1
+Rs in a 10
+T1 a 0 b 0 Z0=50 TD=1n
+Rl b 0 90
+V2 x 0 2
+T2 x y p q Z0=100 TD=2n
+Ry y 0 1k
+Rp p q 300
+Rq q 0 50
+.dc V1 -1 1 0.5
+.end

@@ -1,0 +1,10 @@
+Behavioural multiplier and time-dependent B source driving an RC filter
+V1 a 0 SIN(0 1 10k)
+V2 b 0 SIN(0 0.5 12k)
+Bmul m 0 V={v(a)*v(b) + 0.1*sin(2*pi*1k*time)}
+R1 m out 1k
+C1 out 0 10n
+Bdrv 0 drv I={1m*v(out)*(time < 200u ? 1 : -1)*tanh(abs(time-200u)/20u)}
+R2 drv 0 1k
+.tran 0.5u 500u
+.end

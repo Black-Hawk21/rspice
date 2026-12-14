@@ -1,0 +1,10 @@
+MOS level 3 temperature sweep: process-derived threshold and mobility
+VDS d 0 2
+VGS g 0 1.5
+M1 d g 0 0 n3 L=1.2u W=10u
+M2 d2 g 0 0 nt L=2u W=10u
+VD2 d2 0 2
+.model n3 NMOS(LEVEL=3 TOX=25n NSUB=1.5e16 UO=550 NSS=1e10 TPG=1 VMAX=1.8e5 THETA=0.08 ETA=0.03 KAPPA=0.4 XJ=0.2u LD=0.1u NFS=6e11)
+.model nt NMOS(LEVEL=3 VTO=0.7 KP=60u GAMMA=0.4 PHI=0.6 THETA=0.05 TNOM=50)
+.dc TEMP -40 125 5
+.end

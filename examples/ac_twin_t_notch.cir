@@ -1,0 +1,11 @@
+Twin-T notch filter with a buffered load, 1.59 kHz notch
+V1 in 0 AC 1
+R1 in a 10k
+R2 a out 10k
+C3 a 0 20n
+C1 in b 10n
+C2 b out 10n
+R3 b 0 5k
+RL out 0 1meg
+.ac dec 20 10 100k
+.end

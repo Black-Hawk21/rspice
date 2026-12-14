@@ -1,0 +1,6 @@
+Sources with both a DC value and a waveform: .tran starts from the waveform
+V1 in 0 DC 2 PULSE(0.5 5 1u 1u 1u 10u 20u)
+R1 in a 1k
+C1 a 0 c=0.5n m=2
+.tran 10n 30u
+.end

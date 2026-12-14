@@ -1,0 +1,11 @@
+Common-source NMOS amplifier with PMOS load: channel thermal and flicker noise
+VDD vdd 0 5
+VIN in 0 DC 1.05 AC 1
+VB pb 0 3.8
+M1 out in 0 0 nm L=1u W=10u AD=20p AS=20p
+M2 out pb vdd vdd pm L=2u W=10u AD=20p AS=20p
+CL out 0 0.2p
+.model nm NMOS(VTO=0.7 KP=110u GAMMA=0.4 LAMBDA=0.04 PHI=0.7 TOX=20n CGSO=0.3n CGDO=0.3n CJ=0.2m KF=3e-28 AF=1)
+.model pm PMOS(VTO=-0.8 KP=50u GAMMA=0.5 LAMBDA=0.05 PHI=0.7 TOX=20n CGSO=0.3n CGDO=0.3n CJ=0.3m KF=1e-28 AF=1.2)
+.noise v(out) vin dec 10 10 10g 1
+.end

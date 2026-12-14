@@ -1,0 +1,16 @@
+CMOS inverter at -40 C with TNOM=50 C and junction capacitances
+* The PMOS card has its own TNOM; Rt follows TC1/TC2 and Rd runs 30 K
+* above the circuit.
+.options tnom=50
+.temp -40
+Vdd vdd 0 3.3
+Vin in 0 PULSE(0 3.3 1n 1n 1n 10n 22n)
+M1 out in 0 0 nch W=4u L=1u AD=8p AS=8p PD=12u PS=12u
+M2 out in vdd vdd pch W=8u L=1u AD=16p AS=16p PD=20u PS=20u
+Cl out 0 50f
+Rt out t 1k tc1=2e-3 tc2=1e-5
+Rd t 0 100k dtemp=30 tc1=-1e-3
+.model nch nmos (level=1 vto=0.7 kp=110u gamma=0.4 lambda=0.04 phi=0.7 tox=10n cj=4e-4 mj=0.45 cjsw=3e-10 mjsw=0.3 pb=0.8 js=1e-4 cgso=2e-10 cgdo=2e-10)
+.model pch pmos (level=1 vto=-0.8 kp=50u gamma=0.5 lambda=0.05 phi=0.7 tox=10n cj=5e-4 mj=0.5 cjsw=3.5e-10 pb=0.85 tnom=20 cgso=2e-10 cgdo=2e-10)
+.tran 0.1n 40n 0 0.02n
+.end

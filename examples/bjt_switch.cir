@@ -1,0 +1,9 @@
+NPN switch driven through a base resistor, with junction capacitance and transit times
+VCC vcc 0 DC 5
+V1 in 0 PULSE(0 5 100n 5n 5n 1u 2u)
+RB in b 4.7k
+RC vcc c 1k
+Q1 c b 0 qn
+.model qn NPN(IS=1e-15 BF=100 BR=2 VAF=80 CJE=2p CJC=1.5p TF=0.3n TR=20n)
+.tran 0.2n 2.5u
+.end

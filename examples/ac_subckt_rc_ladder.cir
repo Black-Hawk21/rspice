@@ -1,0 +1,11 @@
+RC ladder of included subcircuit sections, parameters and a .func
+.param r0=1k ctot='4*1n'
+.include lib/rc_section.inc
+V1 in 0 DC 0 AC 1
+X1 in n1 rcsec k=1 c={ctot/4}
+X2 n1 n2 rcsec k=2 c={ctot/4}
+X3 n2 n3 rcsec k=3 c={ctot/4}
+X4 n3 out rcsec k=4 c={ctot/4}
+Rl out 0 {10*r0}
+.ac dec 10 1k 100meg
+.end

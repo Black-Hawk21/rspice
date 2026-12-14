@@ -1,0 +1,8 @@
+DC sweep through a switch threshold
+V1 c 0 0
+Vdd vdd 0 5
+R1 vdd out 1k
+S1 out 0 c 0 sm
+.model sm SW(VT=1.2 VH=0.3 RON=10 ROFF=1meg)
+.dc V1 0 3 0.1
+.end

@@ -1,0 +1,14 @@
+JFET common-source amplifier: AC, noise and transient
+Vdd vdd 0 15
+Vin in 0 DC 0 AC 1 SIN(0 0.1 10k)
+Cin in g 1u
+Rg g 0 1meg
+J1 d g s jn
+Rd vdd d 4.7k
+Rs s 0 1k
+Cs s 0 100u
+Cout d out 1u
+Rl out 0 47k
+.model jn NJF(vto=-2.2 beta=1.2e-3 lambda=0.015 rd=20 rs=15 cgs=4p cgd=2p pb=0.8 is=5e-15 kf=1e-16 af=1.1 b=0.9)
+.ac dec 10 10 100meg
+.end

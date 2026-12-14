@@ -1,0 +1,45 @@
+Operating point of a 200-stage CMOS inverter chain (needs GMIN stepping)
+* Plain Newton from zero fails on this chain; ngspice and rspice both
+* reach the solution through dynamic GMIN stepping.
+Vdd vdd 0 3.3
+Vin n0 0 0.4
+.subckt inv in out vdd
+M1 out in 0 0 nch W=2u L=0.5u
+M2 out in vdd vdd pch W=4u L=0.5u
+.ends
+.subckt chain10 in out vdd
+X1 in a1 vdd inv
+X2 a1 a2 vdd inv
+X3 a2 a3 vdd inv
+X4 a3 a4 vdd inv
+X5 a4 a5 vdd inv
+X6 a5 a6 vdd inv
+X7 a6 a7 vdd inv
+X8 a7 a8 vdd inv
+X9 a8 a9 vdd inv
+X10 a9 out vdd inv
+.ends
+.model nch nmos (level=1 vto=0.7 kp=110u gamma=0.4 lambda=0.04 phi=0.7)
+.model pch pmos (level=1 vto=-0.8 kp=50u gamma=0.5 lambda=0.05 phi=0.7)
+XC1 n0 c1 vdd chain10
+XC2 c1 c2 vdd chain10
+XC3 c2 c3 vdd chain10
+XC4 c3 c4 vdd chain10
+XC5 c4 c5 vdd chain10
+XC6 c5 c6 vdd chain10
+XC7 c6 c7 vdd chain10
+XC8 c7 c8 vdd chain10
+XC9 c8 c9 vdd chain10
+XC10 c9 c10 vdd chain10
+XC11 c10 c11 vdd chain10
+XC12 c11 c12 vdd chain10
+XC13 c12 c13 vdd chain10
+XC14 c13 c14 vdd chain10
+XC15 c14 c15 vdd chain10
+XC16 c15 c16 vdd chain10
+XC17 c16 c17 vdd chain10
+XC18 c17 c18 vdd chain10
+XC19 c18 c19 vdd chain10
+XC20 c19 c20 vdd chain10
+.op
+.end

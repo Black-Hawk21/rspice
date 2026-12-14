@@ -1,0 +1,17 @@
+Linear controlled sources E, F, G, H in one DC sweep
+V1 in 0 DC 1
+R1 in a 1k
+Vs a b 0
+R2 b 0 2k
+E1 e 0 b 0 2.5
+Re e 0 10k
+G1 0 g in b 1m
+Rg g 0 3k
+F1 0 f Vs 4
+Rf f 0 r=1k m=2
+H1 h 0 Vs 2k
+Rh h x 50 scale=2
+Ex x 0 g f -0.5
+Rx x 0 1k
+.dc V1 -2 2 0.25
+.end

@@ -1,0 +1,26 @@
+Behavioural sources: B, E/G VALUE, POLY and TABLE, F/H POLY, in one DC sweep
+.param k=0.5
+V1 in 0 DC 0
+R1 in a 1k
+Vs a b 0
+R2 b 0 1k
+B1 sq 0 V={k*v(in)*v(in) - 0.2*sin(v(in))}
+Rsq sq 0 1k
+B2 0 lim I=tanh(2*v(in))*1m + i(vs)*abs(v(a,b)+1)
+Rlim lim 0 2k
+E1 ev 0 VALUE={min(max(v(in), -1), 1.5) + pwr(v(b), 2)}
+Rev ev 0 10k
+G1 0 gv cur={1m*exp(v(in)/4)}
+Rgv gv 0 1k
+E2 ep 0 POLY(2) in 0 b 0 0.1 1 -0.5 0.2 0.3 -0.1
+Rep ep 0 10k
+F1 0 fp POLY(1) Vs 0 2 100
+Rfp fp 0 1k
+H1 hp 0 POLY(2) Vs V1 0 500 -200 1e4
+Rhp hp 0 1k
+E3 etab 0 TABLE {v(in)*2} = (-4, -1) (-1, -0.5) (0, 0) (1, 2) (3, 2.5)
+Ret etab 0 1k
+G2 0 gtab TABLE {v(in)} = (-2 -1m) (0 0) (2 3m)
+Rgt gtab 0 1k
+.dc V1 -3 3 0.05
+.end

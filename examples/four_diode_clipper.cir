@@ -1,0 +1,11 @@
+Anti-parallel diode clipper: harmonics and THD of a clipped 1 kHz sine
+V1 in 0 SIN(0.2 2 1k)
+R1 in out 1k
+D1 out 0 dm
+D2 0 out dm
+R2 out a 100
+C1 a 0 100n
+.model dm D(IS=1e-14)
+.tran 1u 3m
+.four 1k v(out) v(out,a) i(v1)
+.end

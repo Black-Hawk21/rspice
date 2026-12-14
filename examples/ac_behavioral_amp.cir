@@ -1,0 +1,9 @@
+Small-signal gain of behavioural sources around a nonzero operating point
+V1 in 0 DC 0.8 AC 1
+R1 in a 1k
+B1 a 0 I={0.5m*v(a)^2}
+E1 out 0 VALUE={3*v(a) - v(a)*v(a)}
+C1 a 0 10n
+Rl out 0 1k
+.ac dec 10 100 10meg
+.end

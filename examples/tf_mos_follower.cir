@@ -1,0 +1,9 @@
+NMOS source follower: gain from gate to the current in the load ammeter
+VDD vdd 0 5
+VG g 0 2.5
+M1 vdd g s 0 nm L=2u W=20u
+RS s x 2k
+VX x 0 0
+.model nm NMOS(VTO=0.7 KP=110u GAMMA=0.4 LAMBDA=0.02 PHI=0.7)
+.tf i(vx) vg
+.end

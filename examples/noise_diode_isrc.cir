@@ -1,0 +1,8 @@
+Diode shot and flicker noise, referred to a current-source input (A/sqrt(Hz))
+I1 0 a DC 1m AC 1
+D1 a 0 dm
+R1 a b 10k
+C1 b 0 1n
+.model dm D(IS=1e-14 N=1.2 CJO=5p KF=1e-14 AF=1)
+.noise v(a,b) i1 oct 4 10 10meg
+.end

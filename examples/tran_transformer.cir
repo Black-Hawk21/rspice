@@ -1,0 +1,12 @@
+Coupled-inductor transformer with a resistive load and a leaky second winding
+V1 in 0 SIN(0 10 10k)
+Rs in p 50
+L1 p 0 10m
+L2 s 0 2.5m
+L3 t 0 1m
+K12 L1 L2 0.95
+K13 L1 L3 -0.2
+RL s 0 100
+R3 t 0 1k
+.tran 1u 300u
+.end

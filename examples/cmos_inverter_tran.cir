@@ -1,0 +1,10 @@
+CMOS inverter driving a load capacitor, with gate and junction capacitances
+VDD vdd 0 5
+VIN in 0 PULSE(0 5 1n 0.5n 0.5n 4n 10n)
+MP out in vdd vdd pm L=1u W=20u AD=40p AS=40p PD=24u PS=24u
+MN out in 0 0 nm L=1u W=10u AD=20p AS=20p PD=14u PS=14u
+CL out 0 50f
+.model nm NMOS(VTO=0.7 KP=110u GAMMA=0.4 LAMBDA=0.04 PHI=0.7 TOX=20n CGSO=0.3n CGDO=0.3n CJ=0.2m CJSW=1n MJ=0.5 PB=0.8)
+.model pm PMOS(VTO=-0.8 KP=50u GAMMA=0.5 LAMBDA=0.05 PHI=0.7 TOX=20n CGSO=0.3n CGDO=0.3n CJ=0.3m CJSW=1n MJ=0.5 PB=0.8)
+.tran 5p 12n
+.end

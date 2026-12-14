@@ -1,0 +1,11 @@
+Common-emitter stage driven into cutoff: harmonics and THD of a 10 kHz sine
+VCC vcc 0 12
+VIN in 0 SIN(1.6 1.2 10k)
+RS in b 1k
+RC vcc c 4.7k
+RE e 0 1k
+Q1 c b e qn
+.model qn NPN(IS=1e-15 BF=150 VAF=80 CJE=2p CJC=1p)
+.tran 0.1u 0.3m
+.four 10k v(c) v(e)
+.end

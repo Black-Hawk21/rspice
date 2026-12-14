@@ -1,0 +1,14 @@
+Common-emitter stage whose bandwidth is set by the base resistance RB and the split B-C capacitance
+VCC vcc 0 12
+VIN in 0 DC 0 AC 1
+RS in s 600
+C1 s b 10u
+R1 vcc b 82k
+R2 b 0 15k
+RC vcc c 4.7k
+RE e 0 1k
+CE e 0 100u
+Q1 c b e qn
+.model qn NPN(IS=2e-15 BF=120 VAF=60 RB=300 RBM=40 RC=20 RE=2 CJE=6p CJC=2p XCJC=0.3 TF=0.5n XTF=2 ITF=5m)
+.ac dec 10 10 1g
+.end

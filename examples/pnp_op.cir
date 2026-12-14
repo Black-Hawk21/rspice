@@ -1,0 +1,10 @@
+PNP current source biased from a divider (operating point)
+VCC vcc 0 10
+R1 vcc b 20k
+R2 b 0 47k
+RE vcc e 2.2k
+Q1 c b e qp
+RL c 0 1k
+.model qp PNP(IS=5e-15 BF=120 VAF=50)
+.op
+.end

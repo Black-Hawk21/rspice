@@ -1,0 +1,13 @@
+Operating point of nodes with no DC path (ngspice transient op)
+* Node c is reached only through C2, so the DC matrix is singular. ngspice
+* falls back to its transient op: 10 us with the sources held, which
+* charges C2 by 1 mA * 10 us / 1 nF = 10 V.
+I2 0 c 1m
+C2 b c 1n
+R9 b 0 1k
+Vd d 0 2
+R1 d e 1k
+C3 e f 2n
+R2 f 0 3k
+.op
+.end

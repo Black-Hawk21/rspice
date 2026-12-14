@@ -1,0 +1,6 @@
+Power diode forward I-V where the series resistance RS dominates at high current
+V1 a 0 0
+D1 a 0 dpwr area=2
+.model dpwr D(IS=1e-12 N=1.5 RS=0.4 CJO=50p)
+.dc V1 0 2.5 0.02
+.end

@@ -1,0 +1,10 @@
+Diode and zener I-V through 100 ohm, DC sweep into breakdown
+V1 in 0 0
+R1 in a 100
+D1 a 0 dsig
+R2 in b 100
+D2 0 b dz
+.model dsig D(IS=2.52n N=1.752 CJO=4p M=0.4 TT=20n)
+.model dz D(IS=1e-14 BV=5.1 IBV=1m)
+.dc V1 -8 3 0.05
+.end

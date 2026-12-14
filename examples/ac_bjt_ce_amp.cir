@@ -1,0 +1,16 @@
+Common-emitter amplifier: coupling caps, emitter bypass and transistor capacitances set the band
+VCC vcc 0 12
+VIN in 0 DC 0 AC 1
+RS in s 50
+C1 s b 10u
+R1 vcc b 47k
+R2 b 0 10k
+RC vcc c 3.3k
+RE e 0 1k
+CE e 0 100u
+C2 c out 10u
+RL out 0 10k
+Q1 c b e qn
+.model qn NPN(IS=1e-15 BF=150 VAF=80 CJE=8p CJC=3p TF=0.4n)
+.ac dec 10 1 1g
+.end

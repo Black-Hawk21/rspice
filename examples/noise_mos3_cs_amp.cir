@@ -1,0 +1,9 @@
+MOS level 3 common-source amplifier noise with flicker
+Vdd vdd 0 5
+Vin in 0 DC 1.2 AC 1
+Rg in g 1k
+M1 d g 0 0 n3 L=1.2u W=20u
+Rd vdd d 10k
+.model n3 NMOS(LEVEL=3 TOX=25n NSUB=1.5e16 VTO=0.75 UO=550 VMAX=1.8e5 THETA=0.08 ETA=0.03 KAPPA=0.4 XJ=0.2u LD=0.1u KF=1e-26 AF=1.2)
+.noise v(d) Vin dec 10 10 100meg
+.end

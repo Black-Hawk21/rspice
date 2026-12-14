@@ -1,0 +1,8 @@
+Lossless line AC: mismatched source and load, quarter-wave resonances
+V1 in 0 DC 0 AC 1
+Rs in a 25
+T1 a 0 b 0 Z0=50 TD=1n
+Rl b 0 200
+Cl b 0 1p
+.ac lin 200 1meg 2g
+.end

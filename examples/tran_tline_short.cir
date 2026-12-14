@@ -1,0 +1,7 @@
+Short line delay versus the time step
+V1 in 0 SIN(0 1 100meg)
+Rs in a 30
+T1 a 0 b 0 Z0=60 TD=0.05n
+Rl b 0 120
+.tran 0.1n 30n
+.end

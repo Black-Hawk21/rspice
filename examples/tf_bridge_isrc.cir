@@ -1,0 +1,9 @@
+Resistive bridge driven by a current source: differential transfer resistance
+I1 0 top DC 1m
+R1 top a 1k
+R2 a 0 2k
+R3 top b 1.5k
+R4 b 0 1.2k
+RL a b 10k
+.tf v(a,b) i1
+.end

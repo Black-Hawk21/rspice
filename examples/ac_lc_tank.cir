@@ -1,0 +1,10 @@
+Parallel LC tank driven by a current source, with a DC bias path
+I1 0 tank DC 1m AC 1m
+R1 tank 0 10k
+L1 tank mid 1m
+R2 mid 0 2
+C1 tank 0 10n
+V2 out 0 DC 1
+R3 tank out 100k
+.ac lin 201 10k 90k
+.end

@@ -1,0 +1,8 @@
+Relaxation oscillator from a voltage-controlled switch with hysteresis
+Vdd vdd 0 5
+R1 vdd cap 10k
+C1 cap 0 10n
+S1 cap 0 cap 0 swm
+.model swm SW(VT=2.5 VH=1 RON=100 ROFF=10meg)
+.tran 1u 600u UIC
+.end

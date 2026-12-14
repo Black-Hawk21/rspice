@@ -1,0 +1,11 @@
+BSIM3 common-source amplifier noise: NMOS NOIMOD=2 (BSIM3 thermal and flicker), PMOS NOIMOD=1 (SPICE2)
+VDD vdd 0 3.3
+VIN in 0 DC 0.9 AC 1
+VB pb 0 2.2
+M1 out in 0 0 nb L=0.5u W=10u AD=10p AS=10p NRD=2 NRS=2
+M2 out pb vdd vdd pb L=1u W=20u M=2
+CL out 0 0.1p
+.model nb NMOS LEVEL=49 VERSION=3.3 TOX=9n VTH0=0.55 U0=420 RSH=5 NOIMOD=2 KF=2e-27 AF=1.2 NOIA=2e20 LINTNOI=10n
+.model pb PMOS LEVEL=49 VERSION=3.3 TOX=9n VTH0=-0.6 U0=150 NOIMOD=1 KF=1e-27 AF=1.1
+.noise v(out) vin dec 5 10 10g 1
+.end

@@ -1,0 +1,10 @@
+BSIM3 CMOS inverter step response (drawn in the schematic editor)
+VDD vdd 0 DC 3.3
+VIN in 0 PULSE(0 3.3 0.5n 0.1n 0.1n 2n 5n)
+MP out in vdd vdd pbsim3 L=0.35u W=4u
+MN out in 0 0 nbsim3 L=0.35u W=2u
+CL out 0 20f
+.model pbsim3 PMOS(LEVEL=49 VERSION=3.3 TOX=7.6n VTH0=-0.62 U0=130 CGSO=0.28n CGDO=0.28n CJ=1.1m)
+.model nbsim3 NMOS(LEVEL=49 VERSION=3.3 TOX=7.6n VTH0=0.52 U0=420 CGSO=0.25n CGDO=0.25n CJ=0.9m)
+.tran 2p 6n
+.end

@@ -1,0 +1,10 @@
+CMOS inverter step response (drawn in the schematic editor)
+VDD vdd 0 DC 5
+VIN in 0 PULSE(0 5 1n 0.5n 0.5n 4n 10n)
+MP out in vdd vdd pm1 L=1u W=20u
+MN out in 0 0 nm1 L=1u W=10u
+CL out 0 50f
+.model pm1 PMOS(VTO=-0.8 KP=50u GAMMA=0.5 LAMBDA=0.05 PHI=0.7 TOX=20n CGSO=0.3n CGDO=0.3n)
+.model nm1 NMOS(VTO=0.7 KP=110u GAMMA=0.4 LAMBDA=0.04 PHI=0.7 TOX=20n CGSO=0.3n CGDO=0.3n)
+.tran 5p 12n
+.end

@@ -1,0 +1,19 @@
+CMOS buffer chain from parameterised, nested subcircuits and a .lib corner
+.param vdd=3.3 wn=2u wp={2*wn} lmin=0.5u
+.lib 'lib/cmos.lib' tt
+.subckt inv in out vdd params: wn=1u wp=2u
+M1 out in 0 0 nch W={wn} L={lmin} AD={wn*1u} AS={wn*1u}
+M2 out in vdd vdd pch W={wp} L={lmin} AD={wp*1u} AS={wp*1u}
+.ends inv
+.subckt buf in out vdd params: scale=1
+X1 in mid vdd inv wn={wn*scale} wp={wp*scale}
+X2 mid out vdd inv wn={2*wn*scale} wp={2*wp*scale}
+Cl mid 0 {10f*scale}
+.ends
+Vdd vdd 0 {vdd}
+Vin in 0 PULSE(0 {vdd} 1n 0.2n 0.2n 5n 10n)
+X1 in a vdd buf
+X2 a b vdd buf scale=2
+Cload b 0 50f
+.tran 5p 20n
+.end

@@ -1,0 +1,10 @@
+Sources with both a DC value and a waveform: .op uses the DC value
+V1 in 0 DC 2 PULSE(0 5 1u 1u 1u 10u 20u)
+I1 0 b DC 1m SIN(0 2m 1k)
+R1 in a 1k
+R2 a 0 1k
+R3 b a 2k
+D1 a 0 dm
+.model dm D(IS=1e-14)
+.op
+.end

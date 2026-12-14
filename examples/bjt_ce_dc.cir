@@ -1,0 +1,9 @@
+Common-emitter NPN stage: transfer curve with Early effect and high injection
+VCC vcc 0 5
+VB in 0 0
+RB in b 10k
+RC vcc c 1k
+Q1 c b 0 qn
+.model qn NPN(IS=1e-15 BF=150 BR=3 VAF=60 VAR=10 IKF=20m ISE=1e-14 NE=1.6 ISC=1e-13 NC=2)
+.dc VB 0 3 0.01
+.end

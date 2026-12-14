@@ -1,0 +1,20 @@
+* Level 1 CMOS corners for the subcircuit examples.
+.lib tt
+.param tox_nom=20n
+.model nch nmos (level=1 vto={0.7*vt_scale} kp=110u gamma=0.4 lambda=0.04 tox={tox_nom}
++ cgso=0.3n cgdo=0.3n cj=0.4m cjsw=0.3n)
+.model pch pmos (level=1 vto={-0.8*vt_scale} kp=50u gamma=0.5 lambda=0.05 tox={tox_nom}
++ cgso=0.3n cgdo=0.3n cj=0.5m cjsw=0.35n)
+.param vt_scale=1
+.endl tt
+
+.lib ff
+.param vt_scale=0.9
+.param tox_nom=18n
+.lib 'cmos.lib' models
+.endl ff
+
+.lib models
+.model nch nmos (level=1 vto={0.7*vt_scale} kp=130u gamma=0.4 lambda=0.04 tox={tox_nom})
+.model pch pmos (level=1 vto={-0.8*vt_scale} kp=60u gamma=0.5 lambda=0.05 tox={tox_nom})
+.endl models

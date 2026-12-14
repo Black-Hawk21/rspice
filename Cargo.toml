@@ -13,3 +13,7 @@ path = "src/main.rs"
 
 [workspace]
 members = [".", "crates/schematic", "crates/gui"]
+
+[[bench]]
+name = "solver"
+harness = false

@@ -1,0 +1,6 @@
+RC step response, TMAX = TSTOP so only the truncation error limits the step
+V1 in 0 PULSE(0 1 0 1n 1n 5m 10m)
+R1 in out 1k
+C1 out 0 1u
+.tran 1m 20m 0 20m
+.end

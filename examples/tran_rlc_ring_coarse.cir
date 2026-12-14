@@ -1,0 +1,7 @@
+Series RLC ringing at 5 kHz with TMAX = 1 ms, far above its period
+V1 in 0 PULSE(0 1 1u 10n 10n 1 2)
+R1 in a 10
+L1 a b 1m
+C1 b 0 1u
+.tran 10u 2m 0 1m
+.end

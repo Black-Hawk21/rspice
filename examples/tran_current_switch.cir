@@ -1,0 +1,14 @@
+Current-controlled switch and a voltage-controlled switch starting ON
+V1 in 0 SIN(0 2 5k)
+R1 in a 1k
+Vsense a 0 0
+W1 vdd out Vsense wm ON
+.model wm CSW(IT=0.5m IH=0.2m RON=10 ROFF=1meg)
+Vdd vdd 0 3
+Rl out 0 1k
+Cl out 0 100n
+S2 out2 0 in 0 sm ON
+.model sm SW(VT=-0.5 VH=-0.3 RON=50 ROFF=100k)
+R2 vdd out2 1k
+.tran 2u 1m
+.end

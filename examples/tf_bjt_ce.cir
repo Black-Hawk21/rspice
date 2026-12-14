@@ -1,0 +1,10 @@
+Unbypassed common-emitter stage: DC gain and input / output resistance
+VCC vcc 0 12
+VIN in 0 DC 1.6
+RS in b 1k
+RC vcc c 4.7k
+RE e 0 1k
+Q1 c b e qn
+.model qn NPN(IS=1e-15 BF=150 VAF=80)
+.tf v(c) vin
+.end

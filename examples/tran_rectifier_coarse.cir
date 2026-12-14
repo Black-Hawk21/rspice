@@ -1,0 +1,8 @@
+Half-wave rectifier with the default TMAX (TSTEP = TSTOP / 5)
+V1 in 0 SIN(0 5 1k)
+D1 in out dmod
+R1 out 0 1k
+C1 out 0 10u
+.model dmod D(IS=1e-14 N=1 RS=0 CJO=2p TT=5n)
+.tran 1m 5m
+.end

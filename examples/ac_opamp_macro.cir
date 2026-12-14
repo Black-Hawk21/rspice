@@ -1,0 +1,23 @@
+Inverting amplifier with a two-pole op-amp macromodel subcircuit
+.param rin=10k rf=100k
+.subckt opamp inp inn out params: a0=1e5 fp1=10 fp2=5meg
+* input stage: transconductance into a dominant pole
+Rin inp inn 1meg
+G1 0 p1 inp inn 1m
+R1 p1 0 {a0/1m}
+C1 p1 0 {1m/(2*3.14159265358979*fp1*a0)}
+* second pole, buffered
+E2 p2a 0 p1 0 1
+R2 p2a p2 1k
+C2 p2 0 {1/(2*3.14159265358979*fp2*1k)}
+* output buffer with output resistance
+E3 o 0 p2 0 1
+Ro o out 75
+.ends opamp
+V1 in 0 DC 0 AC 1
+R1 in inn {rin}
+R2 inn out {rf}
+X1 0 inn out opamp
+RL out 0 2k
+.ac dec 20 1 100meg
+.end

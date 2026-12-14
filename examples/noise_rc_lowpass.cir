@@ -1,0 +1,6 @@
+RC low-pass noise: the integrated output noise approaches sqrt(kT/C)
+V1 in 0 DC 0 AC 1
+R1 in out 1k
+C1 out 0 1n
+.noise v(out) v1 dec 10 1 100meg 1
+.end

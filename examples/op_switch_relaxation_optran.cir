@@ -1,0 +1,11 @@
+Relaxation oscillator operating point (ngspice transient op)
+* The hysteretic switch has no DC solution: GMIN and source stepping
+* both fail, and the operating point comes from ngspice's transient op
+* (10 us from the last source-stepping iterate, sources held).
+Vdd vdd 0 5
+R1 vdd cap 10k
+C1 cap 0 10n
+S1 cap 0 cap 0 swm
+.model swm SW(VT=2.5 VH=1 RON=100 ROFF=10meg)
+.op
+.end

@@ -1,0 +1,22 @@
+Temperature sweep: diode, zener, BJT, resistor temperature coefficients
+* .dc TEMP sweeps the circuit temperature in Celsius; D3 has its own
+* instance temperature, Q1 runs 10 K above the circuit, RC/RE follow
+* TRC1/TRE1 and R2 follows TC1/TC2.
+V1 in 0 0.7
+D1 in a dmod
+R1 a 0 1k
+D2 0 b dzen area=2
+Rb in b 2k
+D3 in e dmod temp=100
+Re e 0 1k
+Vcc vcc 0 5
+Q1 c bb 0 qn dtemp=10
+Rbb in bb 50k
+Rc vcc c 2k
+R2 vcc f 1k tc1=4e-3 tc2=2e-5
+R3 f 0 1k
+.model dmod D(is=1e-14 n=1.05 rs=5 cjo=2p vj=0.7 m=0.4 tt=5n eg=1.11 xti=3)
+.model dzen D(is=1e-15 bv=4.7 ibv=1m n=1)
+.model qn NPN(is=2e-16 bf=150 br=2 vaf=80 ise=1e-14 ne=1.6 isc=1e-14 nc=2 xtb=1.5 cje=1p cjc=0.5p rc=10 re=2 trc1=3e-3 tre1=1e-3 tnom=35)
+.dc temp -40 125 5
+.end

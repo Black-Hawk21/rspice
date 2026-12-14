@@ -1,0 +1,7 @@
+Line with initial conditions and UIC
+V1 in 0 PULSE(0 1 2n 0.1n 0.1n 2n 20n)
+Rs in a 50
+T1 a 0 b 0 Z0=50 TD=1.5n IC=0.5, 0.01, 0.2, -0.004
+Rl b 0 100
+.tran 0.02n 10n uic
+.end

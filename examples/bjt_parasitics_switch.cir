@@ -1,0 +1,12 @@
+NPN switch with ohmic resistances, bias-dependent base resistance, split B-C capacitance and XTF transit time
+VCC vcc 0 DC 5
+V1 in 0 PULSE(0 5 100n 20n 20n 1u 2u)
+RB in b 2.2k
+RC vcc c 500
+Q1 c b 0 qp 1.5
+.model qp NPN(IS=1e-15 BF=100 BR=2 VAF=80 IKF=50m RB=200 RBM=20 IRB=1m RC=5 RE=1.5
++ CJE=2p CJC=1.5p XCJC=0.4 TF=0.3n XTF=3 VTF=4 ITF=20m TR=20n)
+* Tighter tolerance so that ngspice's adaptive steps resolve the turn-off as finely as ours
+.options reltol=1e-4
+.tran 0.1n 2.5u
+.end

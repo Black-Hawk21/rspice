@@ -1,0 +1,10 @@
+MOS level 3 CMOS inverter driving a load, pulse input
+Vdd vdd 0 3.3
+Vin in 0 PULSE(0 3.3 1n 0.2n 0.2n 4n 10n)
+Mp out in vdd vdd p3 L=0.8u W=8u AD=16p AS=16p PD=20u PS=20u
+Mn out in 0 0 n3 L=0.8u W=4u AD=8p AS=8p PD=12u PS=12u
+Cl out 0 50f
+.model n3 NMOS(LEVEL=3 TOX=15n NSUB=3e16 VTO=0.6 UO=500 VMAX=1.5e5 THETA=0.1 ETA=0.02 KAPPA=0.3 XJ=0.15u LD=0.05u CJ=4e-4 CJSW=3e-10 CGSO=2e-10 CGDO=2e-10)
+.model p3 PMOS(LEVEL=3 TOX=15n NSUB=2e16 VTO=-0.7 UO=200 VMAX=1e5 THETA=0.12 ETA=0.02 KAPPA=0.3 XJ=0.15u LD=0.05u CJ=5e-4 CJSW=3.5e-10 CGSO=2e-10 CGDO=2e-10)
+.tran 0.02n 20n 0 5p
+.end
