@@ -1,0 +1,10 @@
+Three-stage RC ladder driven by a PWL ramp
+V1 in 0 PWL(0 0 100u 2 400u 2 500u -1 1m -1)
+R1 in n1 1k
+C1 n1 0 47n
+R2 n1 n2 2.2k
+C2 n2 0 22n
+R3 n2 n3 4.7k
+C3 n3 0 10n
+.tran 1u 1.5m
+.end

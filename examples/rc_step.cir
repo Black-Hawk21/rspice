@@ -1,0 +1,6 @@
+RC low-pass, step response (tau = 1 ms)
+V1 in 0 PULSE(0 1 0.5m 1u 1u 4m 10m)
+R1 in out 1k
+C1 out 0 1u
+.tran 10u 8m
+.end

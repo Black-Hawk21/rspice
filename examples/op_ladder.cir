@@ -1,0 +1,10 @@
+Operating point of an RLC ladder driven by a pulse source and a current source
+V1 in 0 PULSE(1.5 3 1m 1u 1u 1m 2m)
+R1 in a 1k
+L1 a b 1m
+R2 b 0 2k
+C1 b c 1u
+R3 c 0 500
+I1 c b 2m
+.op
+.end

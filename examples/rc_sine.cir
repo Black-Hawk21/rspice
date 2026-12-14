@@ -1,0 +1,6 @@
+RC low-pass driven by a 1 kHz sine (fc ~ 1.59 kHz)
+V1 in 0 SIN(0 1 1k)
+R1 in out 1k
+C1 out 0 100n
+.tran 2u 5m
+.end

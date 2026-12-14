@@ -1,0 +1,7 @@
+Current source charging a parallel RC, with series caps (floating midpoint)
+I1 0 top PULSE(0 1m 0 1u 1u 200u 400u)
+R1 top 0 2k
+C1 top mid 200n
+C2 mid 0 200n
+.tran 1u 1m
+.end

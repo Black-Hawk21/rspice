@@ -1,0 +1,139 @@
+{
+  "version": 1,
+  "title": "Current source charging a parallel RC, with series caps (floating midpoint)",
+  "components": [
+    {
+      "name": "I1",
+      "pos": {
+        "x": 0,
+        "y": 0
+      },
+      "rotation": 2,
+      "kind": "isource",
+      "source": {
+        "type": "pulse",
+        "v1": "0",
+        "v2": "1m",
+        "td": "0",
+        "tr": "1u",
+        "tf": "1u",
+        "pw": "200u",
+        "per": "400u"
+      }
+    },
+    {
+      "name": "R1",
+      "pos": {
+        "x": 8,
+        "y": 0
+      },
+      "rotation": 0,
+      "kind": "resistor",
+      "value": "2k"
+    },
+    {
+      "name": "C1",
+      "pos": {
+        "x": 16,
+        "y": 0
+      },
+      "rotation": 0,
+      "kind": "capacitor",
+      "value": "200n",
+      "ic": ""
+    },
+    {
+      "name": "C2",
+      "pos": {
+        "x": 16,
+        "y": 6
+      },
+      "rotation": 0,
+      "kind": "capacitor",
+      "value": "200n",
+      "ic": ""
+    },
+    {
+      "name": "",
+      "pos": {
+        "x": 0,
+        "y": 2
+      },
+      "rotation": 0,
+      "kind": "ground"
+    }
+  ],
+  "wires": [
+    {
+      "a": {
+        "x": 0,
+        "y": -2
+      },
+      "b": {
+        "x": 16,
+        "y": -2
+      }
+    },
+    {
+      "a": {
+        "x": 16,
+        "y": 2
+      },
+      "b": {
+        "x": 16,
+        "y": 4
+      }
+    },
+    {
+      "a": {
+        "x": 0,
+        "y": 2
+      },
+      "b": {
+        "x": 8,
+        "y": 2
+      }
+    },
+    {
+      "a": {
+        "x": 8,
+        "y": 2
+      },
+      "b": {
+        "x": 8,
+        "y": 8
+      }
+    },
+    {
+      "a": {
+        "x": 8,
+        "y": 8
+      },
+      "b": {
+        "x": 16,
+        "y": 8
+      }
+    }
+  ],
+  "labels": [
+    {
+      "pos": {
+        "x": 4,
+        "y": -2
+      },
+      "name": "top"
+    },
+    {
+      "pos": {
+        "x": 16,
+        "y": 3
+      },
+      "name": "mid"
+    }
+  ],
+  "tran": {
+    "tstep": "1u",
+    "tstop": "1m",
+    "uic": false
+  }
+}

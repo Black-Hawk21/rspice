@@ -1,0 +1,7 @@
+Resistive divider with a load current, swept downwards
+V1 in 0 DC 0
+R1 in out 3k
+R2 out 0 1k
+I1 out 0 1m
+.dc V1 5 -5 -0.5
+.end

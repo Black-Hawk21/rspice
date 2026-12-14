@@ -1,0 +1,6 @@
+LC tank released from a charged capacitor (UIC)
+C1 top 0 1u IC=1
+L1 top 0 1m
+R1 top 0 1meg
+.tran 1u 1m UIC
+.end

@@ -1,0 +1,128 @@
+{
+  "version": 1,
+  "title": "RC low-pass, step response (tau = 1 ms)",
+  "components": [
+    {
+      "name": "V1",
+      "pos": {
+        "x": 0,
+        "y": 0
+      },
+      "rotation": 0,
+      "kind": "vsource",
+      "source": {
+        "type": "pulse",
+        "v1": "0",
+        "v2": "1",
+        "td": "0.5m",
+        "tr": "1u",
+        "tf": "1u",
+        "pw": "4m",
+        "per": "10m"
+      }
+    },
+    {
+      "name": "R1",
+      "pos": {
+        "x": 6,
+        "y": -6
+      },
+      "rotation": 3,
+      "kind": "resistor",
+      "value": "1k"
+    },
+    {
+      "name": "C1",
+      "pos": {
+        "x": 12,
+        "y": 0
+      },
+      "rotation": 0,
+      "kind": "capacitor",
+      "value": "1u",
+      "ic": ""
+    },
+    {
+      "name": "",
+      "pos": {
+        "x": 6,
+        "y": 2
+      },
+      "rotation": 0,
+      "kind": "ground"
+    }
+  ],
+  "wires": [
+    {
+      "a": {
+        "x": 0,
+        "y": -2
+      },
+      "b": {
+        "x": 0,
+        "y": -6
+      }
+    },
+    {
+      "a": {
+        "x": 0,
+        "y": -6
+      },
+      "b": {
+        "x": 4,
+        "y": -6
+      }
+    },
+    {
+      "a": {
+        "x": 8,
+        "y": -6
+      },
+      "b": {
+        "x": 12,
+        "y": -6
+      }
+    },
+    {
+      "a": {
+        "x": 12,
+        "y": -6
+      },
+      "b": {
+        "x": 12,
+        "y": -2
+      }
+    },
+    {
+      "a": {
+        "x": 0,
+        "y": 2
+      },
+      "b": {
+        "x": 12,
+        "y": 2
+      }
+    }
+  ],
+  "labels": [
+    {
+      "pos": {
+        "x": 0,
+        "y": -6
+      },
+      "name": "in"
+    },
+    {
+      "pos": {
+        "x": 12,
+        "y": -6
+      },
+      "name": "out"
+    }
+  ],
+  "tran": {
+    "tstep": "10u",
+    "tstop": "8m",
+    "uic": false
+  }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "rspice"
+version = "0.1.0"
+edition = "2021"
+description = "A SPICE-style circuit simulator written in Rust"
+license = "MIT"
+
+[dependencies]
+
+[[bin]]
+name = "rspice"
+path = "src/main.rs"
+
+[workspace]
+members = [".", "crates/schematic", "crates/gui"]

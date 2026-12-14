@@ -1,0 +1,6 @@
+Load resistor sweep on a source with internal resistance
+V1 src 0 12
+Rs src out 50
+RL out 0 1k
+.dc RL 10 500 10
+.end

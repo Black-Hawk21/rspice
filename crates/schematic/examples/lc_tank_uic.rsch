@@ -1,0 +1,83 @@
+{
+  "version": 1,
+  "title": "LC tank released from a charged capacitor (UIC)",
+  "components": [
+    {
+      "name": "C1",
+      "pos": {
+        "x": 0,
+        "y": 0
+      },
+      "rotation": 0,
+      "kind": "capacitor",
+      "value": "1u",
+      "ic": "1"
+    },
+    {
+      "name": "L1",
+      "pos": {
+        "x": 8,
+        "y": 0
+      },
+      "rotation": 0,
+      "kind": "inductor",
+      "value": "1m",
+      "ic": ""
+    },
+    {
+      "name": "R1",
+      "pos": {
+        "x": 16,
+        "y": 0
+      },
+      "rotation": 0,
+      "kind": "resistor",
+      "value": "1meg"
+    },
+    {
+      "name": "",
+      "pos": {
+        "x": 8,
+        "y": 2
+      },
+      "rotation": 0,
+      "kind": "ground"
+    }
+  ],
+  "wires": [
+    {
+      "a": {
+        "x": 0,
+        "y": -2
+      },
+      "b": {
+        "x": 16,
+        "y": -2
+      }
+    },
+    {
+      "a": {
+        "x": 0,
+        "y": 2
+      },
+      "b": {
+        "x": 16,
+        "y": 2
+      }
+    }
+  ],
+  "labels": [
+    {
+      "pos": {
+        "x": 0,
+        "y": -2
+      },
+      "name": "top"
+    }
+  ],
+  "tran": {
+    "tstep": "1u",
+    "tstop": "1m",
+    "uic": true
+  }
+}

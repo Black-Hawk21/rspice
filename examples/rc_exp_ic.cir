@@ -1,0 +1,8 @@
+EXP source, with an initial condition set by .ic (no UIC)
+V1 in 0 EXP(0 2 50u 40u 300u 80u)
+R1 in out 1k
+C1 out 0 100n
+R2 out 0 10k
+.ic v(out)=0
+.tran 1u 600u
+.end

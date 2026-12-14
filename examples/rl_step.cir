@@ -1,0 +1,6 @@
+RL circuit, current step (tau = L/R = 100 us)
+V1 in 0 PULSE(0 5 10u 100n 100n 300u 1m)
+R1 in mid 100
+L1 mid 0 10m
+.tran 1u 600u
+.end

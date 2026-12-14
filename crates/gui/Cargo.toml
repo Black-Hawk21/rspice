@@ -1,0 +1,23 @@
+[package]
+name = "rspice-gui"
+version = "0.1.0"
+edition = "2021"
+description = "Schematic editor for rspice"
+license = "MIT"
+
+[dependencies]
+rspice = { path = "../.." }
+rspice-schematic = { path = "../schematic" }
+# OpenGL (glow) rather than the default wgpu renderer: it runs on more
+# machines, including VMs and software rendering.
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "wayland",
+    "x11",
+] }
+egui_plot = "0.39"
+rfd = "0.18"

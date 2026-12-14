@@ -1,0 +1,7 @@
+Series RLC, underdamped ringing (f0 ~ 5.03 kHz, Q ~ 3.2)
+V1 in 0 PULSE(0 1 0 1u 1u 0.5m 1m)
+R1 in a 10
+L1 a b 1m
+C1 b 0 1u
+.tran 1u 2m
+.end

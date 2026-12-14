@@ -1,0 +1,10 @@
+Unbalanced bridge, nested sweep of a voltage and a current source
+V1 top 0 DC 10
+R1 top a 1k
+R2 top b 2.2k
+R3 a 0 3.3k
+R4 b 0 4.7k
+R5 a b 10k
+I1 0 a DC 0
+.dc V1 0 10 1 I1 -1m 1m 0.5m
+.end
