@@ -1,0 +1,10 @@
+MOS level 6 CMOS inverter driving a load: Meyer caps (TOX), overlaps and junction capacitances
+Vdd vdd 0 3.3
+Vin in 0 PULSE(0 3.3 1n 0.5n 0.5n 4n 10n)
+Mp out in vdd vdd p6 L=1u W=8u AD=16p AS=16p PD=20u PS=20u
+Mn out in 0 0 n6 L=1u W=4u AD=8p AS=8p PD=12u PS=12u
+Cl out 0 20f
+.model n6 NMOS(LEVEL=6 TOX=20n VTO=0.6 KV=1.5 NV=0.9 NC=1.25 GAMMA=0.4 PHI=0.7 SIGMA=0.01 LAMBDA0=0.04 CGSO=2e-10 CGDO=2e-10 CJ=4e-4 CJSW=3e-10 PB=0.8)
+.model p6 PMOS(LEVEL=6 TOX=20n VTO=-0.7 KV=1.8 NV=0.8 NC=1.4 U0=200 GAMMA=0.45 PHI=0.7 LAMBDA0=0.05 CGSO=2e-10 CGDO=2e-10 CJ=5e-4 CJSW=3e-10 PB=0.8)
+.tran 0.02n 20n
+.end

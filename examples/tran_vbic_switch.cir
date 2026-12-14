@@ -1,0 +1,14 @@
+VBIC switching stage: stored charge (TF, TR; QCO left out: ngspice 42 mis-stamps the Qbcx current, which makes its result depend on the time step), base-drive pulse, saturation and recovery
+Vcc vcc 0 5
+Vin in 0 PULSE(0 3 1n 0.2n 0.2n 4n 10n)
+Rb in b 2k
+Rc vcc c 1k
+Cl c 0 50f
+Q1 c b 0 0 N1
+.MODEL N1 NPN LEVEL=4
++ IS=1e-16 IBEI=1e-18 IBEN=5e-15 IBCI=2e-17 IBCN=5e-15 ISP=1e-15 RCX=10
++ RCI=60 RBX=10 RBI=40 RE=2 RS=20 RBP=40 VEF=10 VER=4 IKF=2e-3 ITF=8e-2
++ XTF=20 IKR=2e-4 IKP=2e-4 CJE=1e-13 CJC=2e-14 CJEP=1e-13 CJCP=4e-13 VO=2
++ GAMM=2e-11 HRCF=2 AVC1=2 AVC2=15 TF=10e-12 TR=100e-12 CBEO=5f CBCO=3f
+.tran 0.01n 20n
+.end

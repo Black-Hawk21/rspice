@@ -1,0 +1,7 @@
+VDMOS output curves: n-channel with RD, RS, RG, quasi saturation, LAMBDA, THETA, MTRIODE; body diode with RB and BV
+VDS d 0 0
+VGS g 0 0
+M1 d g 0 vn
+.model vn VDMOS(VTO=2.8 KP=12 LAMBDA=0.01 THETA=0.05 RD=0.05 RS=0.02 RG=3 RQ=0.4 VQ=5 MTRIODE=1.4 KSUBTHRES=0.12 SUBSHIFT=0.05 RB=0.01 IS=5e-12 N=1.2 BV=60 IBV=1e-6)
+.dc VDS -2 40 0.25 VGS 2 6 1
+.end

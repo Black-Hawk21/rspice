@@ -1,0 +1,8 @@
+LTRA RLC line driven by a pulse into a mismatched load
+Vin in 0 PULSE(0 1 0.1n 0.2n 0.2n 3n 8n)
+Rs in a 25
+O1 a 0 b 0 lline
+Rl b 0 200
+.model lline ltra r=5 l=250n c=100p len=0.5
+.tran 0.02n 16n
+.end

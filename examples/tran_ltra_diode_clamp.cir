@@ -1,0 +1,12 @@
+LTRA RLC line into a diode-clamped CMOS-like receiver (nonlinear termination)
+Vin in 0 PULSE(0 3.3 1n 0.3n 0.3n 4n 10n)
+Rs in a 15
+O1 a 0 b 0 lline
+D1 b vdd dclamp
+D2 0 b dclamp
+Vdd vdd 0 3.3
+Cin b 0 2p
+.model lline ltra r=3 l=300n c=120p len=0.3
+.model dclamp d(is=1e-14 rs=2 cjo=1p)
+.tran 0.02n 25n
+.end

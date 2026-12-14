@@ -1,0 +1,8 @@
+LTRA lossless line (L and C only) with 5 ns delay, matched
+Vin in 0 PULSE(0 1 1n 1n 1n 20n 50n)
+Rs in a 50
+O1 a 0 b 0 lline
+Rl b 0 50
+.model lline ltra l=250n c=100p len=1
+.tran 0.1n 12n
+.end

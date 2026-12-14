@@ -1,0 +1,8 @@
+Level 2 MOSFET switch, drain node with only Meyer capacitance
+.model n2 nmos(level=2 vto=0.7 kp=50u gamma=0.5 nsub=2e16 tox=20n uo=550 ld=0.1u)
+VDD vdd 0 3.3
+VIN in 0 PULSE(0 3.3 1n 0.5n 0.5n 5n 12n)
+RD vdd out 20k
+MN out in 0 0 n2 W=5u L=1u
+.tran 0.02n 12n 0 0.02n
+.end

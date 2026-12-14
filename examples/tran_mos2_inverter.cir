@@ -1,0 +1,10 @@
+MOSFET level 2 CMOS inverter driving a load, with Meyer and junction capacitances
+.model n2 nmos(level=2 vto=0.7 kp=50u gamma=0.5 nsub=2e16 tox=20n uo=550 ucrit=8e4 uexp=0.1 vmax=5e4 neff=2 xj=0.25u ld=0.1u cgso=0.25n cgdo=0.25n cgbo=0.2n pb=0.8 mj=0.45 cjsw=3e-10)
+.model p2 pmos(level=2 vto=-0.8 kp=20u gamma=0.45 nsub=1e16 tox=20n uo=230 lambda=0.02 ld=0.1u cgso=0.25n cgdo=0.25n cj=3e-4)
+VDD vdd 0 3.3
+VIN in 0 PULSE(0 3.3 1n 0.5n 0.5n 5n 12n)
+MP out in vdd vdd p2 W=12u L=1u AD=24p AS=24p PD=16u PS=16u
+MN out in 0 0 n2 W=5u L=1u AD=10p AS=10p PD=12u PS=12u
+CL out 0 50f
+.tran 0.02n 25n 0 0.02n
+.end

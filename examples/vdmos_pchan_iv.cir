@@ -1,0 +1,7 @@
+VDMOS p-channel output curves with RD, RS, LAMBDA and M=2 (body diode forward up to 0.6 V)
+VDS d 0 0
+VGS g 0 0
+M1 d g 0 vp M=2
+.model vp VDMOS(PCHAN VTO=-3.2 KP=8 LAMBDA=0.02 RD=0.1 RS=0.03 IS=1e-12)
+.dc VDS 0.6 -30 -0.2 VGS -2 -6 -1
+.end

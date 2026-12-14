@@ -1,0 +1,12 @@
+LTRA RG line in a transient (resistive: no history), with an RLC line on UIC initial conditions
+Vin in 0 PULSE(0 2 1n 1n 1n 5n 20n)
+Rs in a 10
+O1 a 0 b 0 rgline
+Rl b 0 1k
+Rs2 in c 50
+O2 c 0 d 0 rlcl V1=0.5 I1=1m V2=0.3 I2=-2m
+Rl2 d 0 50
+.model rgline ltra r=10 g=1e-3 len=5
+.model rlcl ltra r=20 l=250n c=100p len=0.5
+.tran 0.05n 30n uic
+.end

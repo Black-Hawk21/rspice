@@ -1,0 +1,10 @@
+VDMOS switching a resistive load: Miller plateau from the nonlinear CGD, RG, quasi saturation, body-diode junction capacitance
+Vdd vdd 0 24
+Vg in 0 PULSE(0 10 100n 20n 20n 2u 5u)
+Rg in g 47
+M1 d g 0 vn
+Rload vdd d 4
+Cl d 0 200p
+.model vn VDMOS(VTO=3 KP=10 LAMBDA=0.01 RD=0.03 RS=0.01 RG=2 RQ=0.2 VQ=3 CGDMAX=1.5n CGDMIN=50p A=0.6 CGS=1.2n IS=2e-12 N=1.1 CJO=800p VJ=0.7 M=0.45 RB=0.02)
+.tran 2n 6u
+.end
