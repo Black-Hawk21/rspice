@@ -1,0 +1,9 @@
+VDMOS common-source amplifier: gate network, nonlinear CGD at the bias point, M=3
+Vdd vdd 0 30
+Vin in 0 DC 3.4 AC 1
+Rg in g 50
+M1 d g 0 vn M=3
+Rd vdd d 20
+.model vn VDMOS(VTO=3 KP=2 LAMBDA=0.02 THETA=0.1 RD=0.1 RS=0.05 RG=1 CGDMAX=1n CGDMIN=30p A=0.5 CGS=800p CJO=500p RB=0.05)
+.ac dec 10 1k 1g
+.end

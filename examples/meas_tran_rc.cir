@@ -1,0 +1,26 @@
+.meas on a transient: RC low-pass driven by a pulse train
+.param vdd=1.8
+V1 in 0 PULSE(0 {vdd} 1u 50n 50n 4u 10u)
+R1 in out 1k
+C1 out 0 1n
+.tran 10n 25u
+.meas tran tpd_rise TRIG v(in) VAL={vdd/2} RISE=1 TARG v(out) VAL={vdd/2} RISE=1
+.meas tran tpd_fall TRIG v(in) VAL='vdd/2' FALL=1 TARG v(out) VAL='vdd/2' FALL=1
+.meas tran trise TRIG v(out) VAL=0.18 RISE=2 TARG v(out) VAL=1.62 RISE=2
+.meas tran t_last WHEN v(out)=0.9 CROSS=LAST
+.meas tran t_x2 WHEN v(out)=v(in) RISE=1
+.meas tran v_at FIND v(out) AT=3u
+.meas tran v_when FIND v(in) WHEN v(out)=1.0 FALL=2
+.meas tran v_td WHEN v(out)=0.5 TD=12u
+.meas tran vavg AVG v(out) FROM=10u TO=20u
+.meas tran vrms RMS v(out) FROM=10u TO=20u
+.meas tran vint INTEG v(out) FROM=10u TO=20u
+.meas tran vmax MAX v(out)
+.meas tran vmin MIN v(out) FROM=2u TO=8u
+.meas tran tmax MAX_AT v(out) FROM=10u TO=20u
+.meas tran vpp PP v(out)
+.meas tran ipk MAX i(v1)
+.meas tran dly TRIG AT=1u TARG v(out) VAL=1 RISE=1
+.meas tran ratio PARAM='tpd_fall/tpd_rise'
+.meas tran never WHEN v(out)=5
+.end

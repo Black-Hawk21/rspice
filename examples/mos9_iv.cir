@@ -1,0 +1,15 @@
+MOS level 9 output curves: NMOS with body bias and NFS, PMOS in reverse mode with RS, M=2, XL, WD
+VDS d 0 0
+VGS g 0 0
+VBS b 0 -1
+M1 d g 0 b n3 L=1.5u W=10u AD=20p AS=20p PD=24u PS=24u
+EDP dp 0 d 0 -1
+EGP gp 0 g 0 -1
+M2 dp gp 0 0 p3 L=1.5u W=20u M=2
+M3 dn g 0 0 n0 L=3u W=6u
+EDN dn 0 d 0 1
+.model n3 NMOS(LEVEL=9 TOX=25n NSUB=1.5e16 VTO=0.75 UO=550 VMAX=1.8e5 THETA=0.08 ETA=0.03 KAPPA=0.4 XJ=0.2u LD=0.1u NFS=6e11 DELTA=0.8 CJ=3e-4 CJSW=4e-10 PB=0.8 MJ=0.45)
+.model p3 PMOS(LEVEL=9 TOX=20n NSUB=2e16 UO=250 VMAX=1e5 THETA=0.1 ETA=0.05 DELTA=0.5 NFS=1e11 RS=20 XL=-0.05u WD=0.2u)
+.model n0 NMOS(LEVEL=9 VTO=0.8 KP=50u GAMMA=0.5 PHI=0.65 THETA=0.03 ETA=0.02)
+.dc VDS -1 5 0.05 VGS 0 5 1
+.end

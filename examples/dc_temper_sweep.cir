@@ -1,0 +1,11 @@
+temper in element and B-source expressions, swept with .dc TEMP
+.param r0=1k
+V1 in 0 1
+R1 in out {r0*(1+0.01*(temper-27))} m=2
+R2 out 0 1k tc1=0.002
+B1 b 0 V={v(out)*temper/100}
+R3 b 0 1k
+B2 0 c I={1m*(1+0.003*(temper-27))}
+R4 c 0 {1k*(1+0.005*(temper-27))}
+.dc temp -20 80 10
+.end

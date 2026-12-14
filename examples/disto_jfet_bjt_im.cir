@@ -1,0 +1,12 @@
+JFET source follower and BJT IM distortion
+Vdd vdd 0 15
+Vin in 0 DC -0.5 DISTOF1 0.05 DISTOF2 0.03 45
+J1 vdd in s jn
+Rs s 0 2k
+Q1 c s e qn
+Rc vdd c 2k
+Re e 0 1k
+.model jn njf(vto=-2 beta=1m lambda=0.01 cgs=3p cgd=1p is=1e-14 rd=10 rs=10)
+.model qn npn(is=1e-15 bf=120 vaf=60 cje=1p cjc=0.5p tf=0.2n)
+.disto dec 3 10k 1g 0.8
+.end

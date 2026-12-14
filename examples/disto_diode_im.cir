@@ -1,0 +1,7 @@
+Diode intermodulation distortion: f2 fixed at FSTART F2OVERF1, DISTOF2 with phase
+Vin in 0 DC 0.65 DISTOF1 0.01 DISTOF2 0.005 30
+Rs in a 100
+D1 a 0 dm
+.model dm d(is=1e-14 cjo=2p tt=1n)
+.disto dec 2 1k 100meg 0.9
+.end

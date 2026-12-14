@@ -1,0 +1,15 @@
+.pz of a common-emitter stage with emitter bypass and Miller capacitance
+VCC vcc 0 12
+VIN in 0 DC 0 AC 1
+RS in s 1k
+CIN s b 1u
+R1 vcc b 47k
+R2 b 0 10k
+Q1 c b e qn
+RC vcc c 3.3k
+RE e 0 1k
+CE e 0 10u
+CL c 0 2p
+.model qn npn(is=1e-15 bf=150 vaf=80 cje=2p cjc=1p tf=0.3n rb=50)
+.pz in 0 c 0 vol pz
+.end

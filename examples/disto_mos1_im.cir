@@ -1,0 +1,9 @@
+MOSFET level 1 common-source amplifier: intermodulation (ngspice 2f1-f2 not compared: its MOS1 code takes the wrong kernel)
+Vdd vdd 0 5
+Vin in 0 DC 1.5 DISTOF1 0.02 DISTOF2 0.01
+Rg in g 1k
+Rd vdd d 5k
+M1 d g 0 0 nm L=2u W=20u AD=40p AS=40p PD=24u PS=24u
+.model nm nmos(level=1 vto=0.8 kp=50u gamma=0.4 phi=0.7 lambda=0.03 tox=20n cgso=2e-10 cgdo=2e-10 cj=3e-4 cjsw=3e-10 pb=0.8)
+.disto dec 3 1k 1g 0.95
+.end

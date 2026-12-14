@@ -1,0 +1,16 @@
+LTRA lines in AC: RLC, LC and RC
+Vin in 0 AC 1
+Rs in a 50
+O1 a 0 b 0 rlcl
+Rl b 0 75
+Rs2 in c 50
+O2 c 0 d 0 lcl
+Rl2 d 0 100
+Rs3 in e 100
+O3 e 0 f 0 rcl
+Cl3 f 0 1p
+.model rlcl ltra r=10 l=250n c=100p len=1
+.model lcl ltra l=300n c=80p len=0.5
+.model rcl ltra r=1e3 c=1e-10 len=0.1
+.ac dec 20 1meg 1g
+.end

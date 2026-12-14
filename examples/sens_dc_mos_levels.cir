@@ -1,0 +1,23 @@
+DC sensitivities of MOS levels 2, 3, 6 and 9 (model and instance parameters)
+vdd vdd 0 5
+vg g 0 1.8
+vb b 0 -0.5
+rd2 vdd d2 10k
+m2 d2 g 0 b n2 l=2u w=10u m=2
+rd3 vdd d3 10k
+m3 d3 g 0 b n3 l=2u w=10u
+rd6 vdd d6 10k
+m6 d6 g 0 b n6 l=2u w=10u
+rd9 vdd d9 10k
+m9 d9 g 0 b n9 l=2u w=10u nrd=2
+r1 d2 out 1k
+r2 d3 out 1k
+r3 d6 out 1k
+r4 d9 out 1k
+rl out 0 10k
+.model n2 nmos(level=2 vto=0.7 tox=25n nsub=1e16 ucrit=2e4 uexp=0.1 vmax=5e4 lambda=0.02 rd=10 rsh=20 is=1e-15 neff=2)
+.model n3 nmos(level=3 tox=25n nsub=1.5e16 vto=0.75 uo=550 vmax=1.8e5 theta=0.08 eta=0.03 kappa=0.4 xj=0.2u ld=0.1u nfs=6e11 delta=0.8 rs=15)
+.model n6 nmos(level=6 vto=0.7 kv=1.8 nv=0.8 kc=4e-5 nc=1.3 gamma=0.45 gamma1=0.05 phi=0.7 sigma=0.02 lambda0=0.03 lambda1=0.01 ld=0.1u)
+.model n9 nmos(level=9 vto=0.8 kp=50u gamma=0.5 phi=0.65 theta=0.03 eta=0.02 rsh=25)
+.sens v(out)
+.end

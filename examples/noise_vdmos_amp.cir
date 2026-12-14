@@ -1,0 +1,9 @@
+VDMOS common-source amplifier noise: channel, RD, RS and flicker (RG, RB and RDS are noiseless in ngspice)
+Vdd vdd 0 30
+Vin in 0 DC 3.4 AC 1
+Rg in g 50
+M1 d g 0 vn M=3
+Rd vdd d 20
+.model vn VDMOS(VTO=3 KP=2 LAMBDA=0.02 THETA=0.1 RD=0.1 RS=0.05 RG=1 RB=0.05 KF=1e-28 AF=1.2)
+.noise v(d) Vin dec 10 10 100meg
+.end

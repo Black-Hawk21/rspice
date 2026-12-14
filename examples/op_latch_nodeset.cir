@@ -1,0 +1,12 @@
+BJT latch: .nodeset picks the stable state
+VCC vcc 0 5
+RC1 vcc c1 1k
+RC2 vcc c2 1k
+RB1 c1 b2 10k
+RB2 c2 b1 10k
+Q1 c1 b1 0 qn
+Q2 c2 b2 0 qn
+.model qn npn(is=1e-15 bf=100)
+.nodeset v(c1)=0.1 v(c2)=5
+.op
+.end

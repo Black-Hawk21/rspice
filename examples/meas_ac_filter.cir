@@ -1,0 +1,22 @@
+.meas on an AC sweep: second-order RLC band-pass
+V1 in 0 DC 0 AC 1
+R1 in a 50
+L1 a out 10u
+C1 out 0 1n
+R2 out 0 1k
+.ac dec 50 100k 100meg
+.meas ac gpk MAX vdb(out)
+.meas ac fpk MAX_AT vdb(out)
+.meas ac f3db WHEN vdb(out)=-3 FALL=1
+.meas ac fcross WHEN vp(out)=-90
+.meas ac g1m FIND vdb(out) AT=1meg
+.meas ac ph1m FIND vp(out) AT=1meg
+.meas ac mag1m FIND vm(out) AT=1meg
+.meas ac re1m FIND vr(out) AT=1meg
+.meas ac im1m FIND vi(out) AT=1meg
+.meas ac plain FIND v(out) AT=1meg
+.meas ac ph3db FIND vp(out) WHEN vdb(out)=-3 FALL=1
+.meas ac gmin MIN vdb(out) FROM=1meg TO=10meg
+.meas ac iin FIND im(v1) AT=1meg
+.meas ac bwratio PARAM='f3db/fpk'
+.end

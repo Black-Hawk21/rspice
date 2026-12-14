@@ -1,0 +1,8 @@
+.sens over frequency: RLC filter (checked against finite differences)
+V1 in 0 DC 0 AC 1
+R1 in a 50
+L1 a out 10u
+C1 out 0 1n
+R2 out 0 1k
+.sens v(out) ac dec 5 100k 10meg
+.end

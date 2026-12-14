@@ -1,0 +1,8 @@
+LTRA RG line (distributed leakage), DC sweep
+Vin in 0 1
+Rs in a 10
+O1 a 0 b 0 rgline
+Rl b 0 1k
+.model rgline ltra r=10 g=1e-3 len=5
+.dc Vin -2 2 0.5
+.end

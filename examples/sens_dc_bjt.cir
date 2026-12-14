@@ -1,0 +1,18 @@
+.sens: DC sensitivity of a BJT stage's collector voltage to every R, V and I
+V1 in 0 DC 5 AC 1
+R1 in out 1k
+R2 out 0 2k
+C1 out 0 1n
+L1 out m 1m
+R4 m 0 5k
+Q1 c out e qn
+RE e 0 100
+RC vcc c 4.7k
+VCC vcc 0 12
+I1 0 c 0.1m
+D1 c x dm
+R3 x 0 10k
+.model qn npn(is=1e-15 bf=100 rb=10)
+.model dm d(is=1e-14)
+.sens v(c,x)
+.end

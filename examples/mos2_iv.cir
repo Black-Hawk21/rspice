@@ -1,0 +1,12 @@
+MOSFET level 2: output and transfer characteristics (NSUB-derived parameters, NFS, XJ, UCRIT/UEXP)
+.model n2 nmos(level=2 vto=0.75 kp=45u gamma=0.6 phi=0.65 nsub=3e16 tox=25n uo=600 ucrit=1e5 uexp=0.15 xj=0.3u ld=0.15u nfs=1e11 delta=0.5 cgso=0.3n cgdo=0.3n cj=2e-4 cjsw=4e-10)
+.model p2 pmos(level=2 vto=-0.85 kp=18u gamma=0.5 nsub=1e16 tox=25n lambda=0.03 ld=0.1u)
+VD d 0 0
+VG g 0 2
+VB b 0 -1
+M1 d g 0 b n2 W=20u L=2u AD=40p AS=40p PD=24u PS=24u
+VDP dp 0 0
+VGP gp 0 -2.5
+M2 dp gp 0 0 p2 W=40u L=3u
+.dc VD 0 5 0.1 VG 1 4 0.5
+.end

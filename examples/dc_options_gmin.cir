@@ -1,0 +1,17 @@
+.options gmin, defl/defw, itl1: reverse-biased junctions show GMIN
+.options gmin=1e-7 defl=2u defw=20u itl1=200 post nopage
+V1 a 0 0
+R1 a k 1k
+D1 0 k dmod
+Q1 c b 0 qn
+RB b a 100k
+RC vcc c 1k
+VCC vcc 0 5
+M1 d g 0 0 nm
+VG g 0 2
+RD vcc d 10k
+.model dmod d(is=1e-14)
+.model qn npn(is=1e-15 bf=100)
+.model nm nmos(vto=1 kp=50u)
+.dc V1 -5 5 0.5
+.end

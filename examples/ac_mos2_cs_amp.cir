@@ -1,0 +1,11 @@
+MOSFET level 2 common-source amplifier: gain, bandwidth and noise
+.model n2 nmos(level=2 vto=0.7 kp=50u gamma=0.5 nsub=2e16 tox=20n uo=550 ucrit=8e4 uexp=0.1 xj=0.25u ld=0.1u nfs=5e10 cgso=0.25n cgdo=0.25n cj=2e-4 kf=1e-26)
+VDD vdd 0 5
+VIN in 0 DC 1.3 AC 1
+RG in g 1k
+M1 d g 0 0 n2 W=40u L=2u AD=80p AS=80p
+RD vdd d 10k
+CL d 0 0.2p
+.ac dec 10 1k 10g
+.noise v(d) vin dec 10 10 100meg
+.end

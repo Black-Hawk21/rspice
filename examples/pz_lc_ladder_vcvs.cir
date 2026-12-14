@@ -1,0 +1,12 @@
+.pz with output referred to ground through the negative node and a VCVS (unstable poles)
+V1 in 0 AC 1
+R1 in a 100
+L1 a b 1m
+C1 b 0 1u
+L2 b c 2m
+C2 c 0 0.5u
+R2 c d 1k
+E1 d 0 c b 2
+Rload d 0 10k
+.pz in 0 0 d cur pz
+.end

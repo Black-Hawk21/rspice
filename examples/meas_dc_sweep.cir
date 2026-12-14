@@ -1,0 +1,21 @@
+.meas on a DC sweep: diode-connected NMOS load and a resistor divider
+VIN in 0 0
+R1 in a 1k
+D1 a 0 dmod
+M1 d in 0 0 nm W=10u L=1u
+RD vdd d 10k
+VDD vdd 0 3
+.model dmod d(is=1e-14 rs=5)
+.model nm nmos(vto=0.7 kp=100u lambda=0.02)
+.dc VIN 0 3 0.05
+.meas dc vth WHEN v(d)=1.5
+.meas dc vfwd FIND v(a) WHEN v(in)=2
+.meas dc vd_at FIND v(d) AT=1.2
+.meas dc vmin MIN v(d)
+.meas dc vmax MAX v(a) FROM=0.5 TO=2.5
+.meas dc vavg AVG v(a)
+.meas dc vpp PP v(d) FROM=0 TO=1.5
+.meas dc cross2 WHEN v(d)=v(a) CROSS=1
+.meas dc ia FIND i(vin) AT=2.5
+.meas dc gain PARAM='(vd_at - vth)*2'
+.end

@@ -1,0 +1,15 @@
+.sens of a MOSFET / JFET / diode circuit: model and instance parameters (series resistances included)
+VDD vdd 0 5
+VG g 0 2
+M1 d g s 0 nm W=10u L=2u
+RD vdd d 5k
+RS s 0 500
+J1 vdd s j1 jx area=2
+RJ j1 0 2k
+D1 d k dmod area=3
+RK k 0 10k
+.model nm nmos(level=1 vto=0.8 kp=60u gamma=0.4 phi=0.65 lambda=0.03 rd=20 rs=15 tox=25n)
+.model jx njf(vto=-1.5 beta=2e-4 lambda=0.01 rd=30 rs=25 is=2e-14)
+.model dmod d(is=2e-15 n=1.2 rs=8)
+.sens v(d)
+.end

@@ -1,0 +1,12 @@
+.pz with a current input: transimpedance of an RC ladder with a bridged-T zero
+I1 0 in DC 0 AC 1
+R1 in a 1k
+C1 a 0 1n
+R2 a b 2k
+C2 b 0 470p
+R3 b out 4.7k
+C3 out 0 220p
+Cb in out 100p
+Rl out 0 10k
+.pz in 0 out 0 cur pz
+.end
