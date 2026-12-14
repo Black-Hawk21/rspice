@@ -24,12 +24,14 @@ pub mod jfet;
 pub mod mosfet;
 pub mod switch;
 pub mod temp;
+pub mod vbic;
+pub mod vdmos;
 
 use crate::circuit::{Circuit, NodeId};
 use std::collections::HashMap;
 
-/// Most terminals any device has (MOSFET: d g s b).
-pub const MAX_TERMINALS: usize = 4;
+/// Most terminals any device has (BJT: c b e, external base, substrate).
+pub const MAX_TERMINALS: usize = 8;
 
 /// Boltzmann's constant and the electron charge as in ngspice.
 pub const BOLTZ: f64 = 1.380_648_52e-23;
@@ -51,6 +53,11 @@ pub struct Eval {
     pub q: [f64; MAX_TERMINALS],
     pub c: Mat,
     pub meyer: Mat,
+    /// The charges whose truncation error limits the time step, as each
+    /// ngspice device's `*trunc.c` lists them (see [`Device::lte_slots`]):
+    /// their charge-dependent part; a slot with a Meyer pair also gets the
+    /// charge moved through that Meyer capacitance.
+    pub qlte: [f64; MAX_TERMINALS],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +74,10 @@ pub enum ModelType {
     Sw,
     /// Current-controlled switch (`W`).
     Csw,
+    /// Vertical power MOSFET (`M` with three nodes).
+    Vdmos,
+    /// Lossy transmission line (`O`).
+    Ltra,
 }
 
 impl ModelType {
@@ -81,6 +92,8 @@ impl ModelType {
             "pjf" => ModelType::Pjf,
             "sw" => ModelType::Sw,
             "csw" => ModelType::Csw,
+            "vdmos" | "vdmosn" | "vdmosp" => ModelType::Vdmos,
+            "ltra" => ModelType::Ltra,
             _ => return None,
         })
     }
@@ -147,6 +160,8 @@ pub enum DeviceKind {
     Mosfet(mosfet::Mosfet),
     Bsim3(Box<bsim3::Bsim3>),
     Jfet(jfet::Jfet),
+    Vdmos(vdmos::Vdmos),
+    Vbic(vbic::Vbic),
 }
 
 impl DeviceKind {
@@ -159,8 +174,25 @@ impl DeviceKind {
             DeviceKind::Mosfet(m) => DeviceKind::Mosfet(m.at_temp(temp, tnom)),
             DeviceKind::Bsim3(m) => DeviceKind::Bsim3(Box::new(m.at_temp(temp, tnom)?)),
             DeviceKind::Jfet(j) => DeviceKind::Jfet(j.at_temp(temp, tnom)),
+            DeviceKind::Vdmos(v) => DeviceKind::Vdmos(v.at_temp(temp, tnom)),
+            DeviceKind::Vbic(v) => DeviceKind::Vbic(v.at_temp(temp, tnom)),
         })
     }
+}
+
+/// What a device was built from: its card and instance parameters, kept so
+/// that `.sens` can rebuild it with one parameter perturbed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceSource {
+    /// Element letter (`d`, `q`, `j`, `m`) and whether a MOSFET is BSIM3.
+    pub letter: u8,
+    pub bsim3: bool,
+    pub card: ModelCard,
+    /// Instance `KEY=value` parameters.
+    pub keys: HashMap<String, f64>,
+    pub area: f64,
+    /// `.options defw defl defad defas` at parse time.
+    pub defaults: [f64; 4],
 }
 
 /// A placed nonlinear device.
@@ -177,6 +209,16 @@ pub struct Device {
     /// Instance `TEMP=` (Celsius) and `DTEMP=` (K above the circuit).
     pub temp: Option<f64>,
     pub dtemp: f64,
+    /// `OFF` on the instance line: the operating point starts with this
+    /// device's junctions at zero volts (ngspice's `MODEINITJCT` and
+    /// `MODEINITFIX`).
+    pub off: bool,
+    /// Junction GMIN (`.options gmin=`); the models other than the BJT are
+    /// written with the default [`GMIN`], and [`Device::eval`] adds the
+    /// difference. Set it with [`Device::set_gmin`].
+    pub gmin: f64,
+    /// The card and instance parameters it was built from.
+    pub source: Option<Box<DeviceSource>>,
 }
 
 impl Device {
@@ -191,6 +233,9 @@ impl Device {
             nominal,
             temp: None,
             dtemp: 0.0,
+            off: false,
+            gmin: GMIN,
+            source: None,
         })
     }
 
@@ -205,18 +250,88 @@ impl Device {
         Ok(())
     }
 
+    /// The charges ngspice checks for truncation error, one slot each in
+    /// [`Eval::qlte`]: a slot with `Some((a, b))` also includes the charge
+    /// integrated through the Meyer capacitance between terminals `a` and
+    /// `b` (ngspice's `qgs`, `qgd`, `qgb` of MOSFET levels 1-3).
+    pub fn lte_slots(&self) -> &'static [Option<(usize, usize)>] {
+        match &self.kind {
+            // capCharge
+            DeviceKind::Diode(_) => &[None],
+            // qbe, qbc
+            DeviceKind::Bjt(_) => &[None, None],
+            // qgs, qgd
+            DeviceKind::Jfet(_) => &[None, None],
+            // qgs, qgd, qgb (Meyer plus overlap); not the junctions
+            DeviceKind::Mosfet(_) => &[Some((1, 2)), Some((1, 0)), Some((1, 3))],
+            // qb, qg, qd
+            DeviceKind::Bsim3(_) => &[None, None, None],
+            // qgs, qgd (the body diode is a device of its own)
+            DeviceKind::Vdmos(_) => &[Some((1, 2)), Some((1, 0))],
+            // qbe, qbex, qbc, qbcx, qbep, qbcp (qbeo and qbco are
+            // capacitors of their own)
+            DeviceKind::Vbic(_) => &[None, None, None, None, None, None],
+        }
+    }
+
+    /// Use junction conductance `gmin` (`.options gmin=`).
+    pub fn set_gmin(&mut self, gmin: f64) {
+        self.gmin = gmin;
+        for k in [&mut self.kind, &mut self.nominal] {
+            if let DeviceKind::Bjt(b) = k {
+                b.gmin = gmin;
+            }
+        }
+    }
+
     pub fn terminals(&self) -> usize {
         self.nodes.len()
     }
 
     /// Currents, charges and their derivatives at terminal voltages `v`.
     pub fn eval(&self, v: &[f64; MAX_TERMINALS]) -> Eval {
-        match &self.kind {
+        let mut e = match &self.kind {
             DeviceKind::Diode(d) => d.eval(v),
             DeviceKind::Bjt(b) => b.eval(v),
             DeviceKind::Mosfet(m) => m.eval(v),
             DeviceKind::Bsim3(m) => m.eval(v),
             DeviceKind::Jfet(j) => j.eval(v),
+            DeviceKind::Vdmos(m) => m.eval(v),
+            DeviceKind::Vbic(q) => q.eval(v),
+        };
+        if let DeviceKind::Bsim3(_) = &self.kind {
+            // qb, qg, qd (d g s b)
+            e.qlte = [0.0; MAX_TERMINALS];
+            e.qlte[..3].copy_from_slice(&[e.q[3], e.q[1], e.q[0]]);
+        }
+        let dg = self.gmin - GMIN;
+        if dg != 0.0 {
+            for &(a, b) in self.junctions() {
+                let i = dg * (v[a] - v[b]);
+                e.i[a] += i;
+                e.i[b] -= i;
+                e.g[a][a] += dg;
+                e.g[b][b] += dg;
+                e.g[a][b] -= dg;
+                e.g[b][a] -= dg;
+            }
+        }
+        e
+    }
+
+    /// Terminal pairs of the junctions that carry GMIN.
+    fn junctions(&self) -> &'static [(usize, usize)] {
+        match &self.kind {
+            // anode, cathode
+            DeviceKind::Diode(_) => &[(0, 1)],
+            // The BJT's GMIN is part of its transport current: see `Bjt`.
+            DeviceKind::Bjt(_) => &[],
+            // bulk to source and to drain
+            DeviceKind::Mosfet(_) | DeviceKind::Bsim3(_) => &[(3, 2), (3, 0)],
+            // gate to source and to drain
+            DeviceKind::Jfet(_) => &[(1, 2), (1, 0)],
+            // GMIN is part of the model, as ngspice adds it.
+            DeviceKind::Vdmos(_) | DeviceKind::Vbic(_) => &[],
         }
     }
 
@@ -236,6 +351,8 @@ impl Device {
             DeviceKind::Mosfet(m) => m.limit(new, old),
             DeviceKind::Bsim3(m) => m.limit(new, old),
             DeviceKind::Jfet(j) => j.limit(new, old),
+            DeviceKind::Vdmos(m) => m.limit(new, old),
+            DeviceKind::Vbic(q) => q.limit(new, old),
         }
     }
 }
@@ -302,6 +419,8 @@ impl Device {
             DeviceKind::Mosfet(m) => m.noise(v),
             DeviceKind::Bsim3(m) => m.noise(v),
             DeviceKind::Jfet(j) => j.noise(v),
+            DeviceKind::Vdmos(m) => m.noise(v),
+            DeviceKind::Vbic(q) => q.noise(v),
         }
     }
 }

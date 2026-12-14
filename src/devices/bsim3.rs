@@ -1883,7 +1883,7 @@ impl Bsim3 {
                     vgs = vgd + vds;
                 }
                 let vcrit = VT * (VT / (std::f64::consts::SQRT_2 * 1.0e-14)).ln();
-                let mut l;
+                let l;
                 if vds >= 0.0 {
                     let (vb, lj) = pnjlim(vbs, bs_o, VT, vcrit);
                     vbs = vb;
@@ -1895,11 +1895,11 @@ impl Bsim3 {
                 }
                 let (n_gs, n_ds, n_bs) = internal(new);
                 let moved = |a: f64, b: f64| (a - b).abs() > 1e-12 * (1.0 + a.abs());
-                l = l || moved(vgs, n_gs) || moved(vds, n_ds) || moved(vbs, n_bs);
-                if !l {
+                // Only pnjlim counts against convergence (ngspice's Check).
+                if !(l || moved(vgs, n_gs) || moved(vds, n_ds) || moved(vbs, n_bs)) {
                     return (new, false);
                 }
-                limited = true;
+                limited = l;
             }
         }
         let mut out = new;
@@ -1998,12 +1998,12 @@ mod tests {
     #[test]
     fn jacobians_match_finite_differences() {
         let biases = [
-            [0.05, 0.3, 0.0, -0.3],
-            [0.5, 0.8, 0.0, -0.3],
-            [2.0, 2.0, 0.0, 0.0],
-            [-0.4, 1.5, 0.0, -0.2],
-            [1.0, 0.6, 1.3, 0.2],
-            [0.02, -1.0, 0.0, 0.0],
+            [0.05, 0.3, 0.0, -0.3, 0.0, 0.0, 0.0, 0.0],
+            [0.5, 0.8, 0.0, -0.3, 0.0, 0.0, 0.0, 0.0],
+            [2.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [-0.4, 1.5, 0.0, -0.2, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.6, 1.3, 0.2, 0.0, 0.0, 0.0, 0.0],
+            [0.02, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         ];
         for capmod in [0.0, 1.0, 2.0, 3.0] {
             for xpart in [0.0, 0.5, 1.0] {
@@ -2069,7 +2069,7 @@ mod tests {
             }
         }
         let p = device(ModelType::Pmos, &p_params, inst());
-        let vn = [1.2, 1.5, 0.0, -0.4];
+        let vn = [1.2, 1.5, 0.0, -0.4, 0.0, 0.0, 0.0, 0.0];
         let vp = vn.map(|x| -x);
         let (en, ep) = (n.eval(&vn), p.eval(&vp));
         for t in 0..4 {
@@ -2091,8 +2091,8 @@ mod tests {
         // Exchanging the drain and source voltages reverses the channel
         // current (the device is symmetric when AD = AS and PD = PS).
         let m = device(ModelType::Nmos, RICH, inst());
-        let a = m.eval(&[1.0, 2.0, 0.0, -0.5]);
-        let b = m.eval(&[0.0, 2.0, 1.0, -0.5]);
+        let a = m.eval(&[1.0, 2.0, 0.0, -0.5, 0.0, 0.0, 0.0, 0.0]);
+        let b = m.eval(&[0.0, 2.0, 1.0, -0.5, 0.0, 0.0, 0.0, 0.0]);
         assert!(
             (a.i[0] + b.i[0]).abs() < 1e-8 * a.i[0].abs(),
             "{} {}",

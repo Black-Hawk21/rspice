@@ -48,7 +48,16 @@ fn compare(name: &str, c: &Circuit) -> Vec<String> {
                 .iter()
                 .zip(b.iter())
                 .fold(0.0f64, |m, (x, y)| m.max((x - y).abs()));
-            if worst > REL_TOL * peak + 1e-15 {
+            // A sensitivity is a finite difference over a 1e-6 relative
+            // step, and `.disto` takes second differences of device
+            // Jacobians over 2e-5 V: both magnify the solvers' round-off in
+            // the operating point.
+            let tol = if ks.name() == "sens" || ks.name().starts_with("disto") {
+                1e-2
+            } else {
+                REL_TOL
+            };
+            if worst > tol * peak + 1e-15 {
                 fails.push(format!(
                     "{what} {label}: differs by {worst:e} (peak {peak:e})"
                 ));

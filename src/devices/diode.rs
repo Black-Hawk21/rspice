@@ -123,6 +123,8 @@ pub struct Diode {
     /// Voltage where the breakdown exponential is anchored (ngspice's
     /// `DIOtBrkdwnV`), if BV is given.
     pub xbv: Option<f64>,
+    /// No noise (a VDMOS body diode: ngspice gives it none).
+    pub quiet: bool,
 }
 
 impl Diode {
@@ -140,6 +142,7 @@ impl Diode {
             area,
             vt: 0.0,
             xbv: None,
+            quiet: false,
         }
     }
 
@@ -188,6 +191,7 @@ impl Diode {
             area: self.area,
             vt,
             xbv,
+            quiet: self.quiet,
         }
     }
 
@@ -227,6 +231,7 @@ impl Diode {
         e.i[1] = -id.v;
         e.q[0] = q.v;
         e.q[1] = -q.v;
+        e.qlte[0] = q.v;
         for (t, s) in [(0, 1.0), (1, -1.0)] {
             e.g[t][0] = s * id.d[0];
             e.g[t][1] = -s * id.d[0];
@@ -239,6 +244,9 @@ impl Diode {
     /// Shot noise of the junction current and its flicker noise, both
     /// between anode and cathode.
     pub fn noise(&self, v: &[f64; MAX_TERMINALS]) -> Vec<NoiseSource> {
+        if self.quiet {
+            return Vec::new();
+        }
         let id = self.current(Dual::cst(v[0] - v[1])).v;
         let m = &self.model;
         vec![

@@ -73,8 +73,67 @@ pub fn parse_in(text: &str, dir: Option<&std::path::Path>) -> Result<Circuit, Pa
     let deck = crate::frontend::preprocess(text, dir)?;
     circuit.title = deck.title;
     circuit.warnings.extend(deck.warnings);
-    let logical: Vec<(usize, String)> =
-        deck.lines.into_iter().map(|l| (l.number, l.text)).collect();
+    let mut logical: Vec<(usize, String)> = Vec::new();
+    let mut meas_lines: Vec<(usize, String)> = Vec::new();
+    for l in deck.lines {
+        let t = l.text.trim_start().to_ascii_lowercase();
+        if matches!(t.split_whitespace().next(), Some(".meas" | ".measure")) {
+            meas_lines.push((l.number, t));
+        } else {
+            logical.push((l.number, l.text));
+        }
+    }
+    // `par('expr')` in a measurement becomes a behavioural source, as in
+    // ngspice: `bpa_00 pa_00 0 v=expr`, read as `v(pa_00)`.
+    let mut par_count = 0;
+    let mut par_lines = Vec::new();
+    for (number, text) in &mut meas_lines {
+        while let Some(at) = text.find("par({") {
+            let open = at + 4;
+            let mut depth = 0;
+            let mut close = None;
+            for (k, ch) in text[open..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(open + k);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let close = close.ok_or_else(|| ParseError {
+                line: *number,
+                message: "unbalanced par(...) in .meas".to_string(),
+            })?;
+            let end = text[close..]
+                .find(')')
+                .map(|k| close + k)
+                .ok_or_else(|| ParseError {
+                    line: *number,
+                    message: "unbalanced par(...) in .meas".to_string(),
+                })?;
+            let expr = &text[open..=close];
+            let node = format!("pa_{:02}", par_count);
+            par_count += 1;
+            par_lines.push((*number, format!("b{} {} 0 v={}", node, node, expr)));
+            text.replace_range(at..=end, &format!("v({})", node));
+        }
+        let spec =
+            crate::analysis::meas::parse_line(text, *number).map_err(|message| ParseError {
+                line: *number,
+                message,
+            })?;
+        circuit.meas.push(spec);
+    }
+    let end = logical
+        .iter()
+        .position(|(_, t)| t.trim().eq_ignore_ascii_case(".end"))
+        .unwrap_or(logical.len());
+    logical.splice(end..end, par_lines);
 
     // `.model` cards may come after the devices that use them.
     let lines: Vec<Line> = logical
@@ -91,6 +150,9 @@ pub fn parse_in(text: &str, dir: Option<&std::path::Path>) -> Result<Circuit, Pa
             Some(".control") => in_control = true,
             Some(".endc") => in_control = false,
             Some(".end") if !in_control => break,
+            Some(".options" | ".option" | ".opt") if !in_control => {
+                parse_options(line, &mut circuit)
+            }
             Some(".model") if !in_control => {
                 let card = parse_model(line)?;
                 if models.insert(card.name.clone(), card).is_some() {
@@ -107,7 +169,7 @@ pub fn parse_in(text: &str, dir: Option<&std::path::Path>) -> Result<Circuit, Pa
     let mut in_control = false;
     let mut refs: Vec<ElementRefs> = Vec::new();
     let mut dc_line = 0;
-    let (mut noise_line, mut tf_line) = (0, 0);
+    let (mut noise_line, mut tf_line, mut sens_line, mut pz_line) = (0, 0, 0, 0);
     let mut four_lines = Vec::new();
     for line in lines {
         let number = line.number;
@@ -139,12 +201,23 @@ pub fn parse_in(text: &str, dir: Option<&std::path::Path>) -> Result<Circuit, Pa
                     parse_tf(&line, &mut circuit)?;
                     tf_line = number;
                 }
+                ".pz" => {
+                    parse_pz(&line, &mut circuit)?;
+                    pz_line = number;
+                }
+                ".disto" => parse_disto(&line, &mut circuit)?,
+                ".sens" => {
+                    parse_sens(&line, &mut circuit)?;
+                    sens_line = number;
+                }
                 ".four" | ".fourier" => {
                     parse_four(&line, &mut circuit)?;
                     four_lines.push(number);
                 }
                 ".ic" => parse_ic(&line, &mut circuit)?,
-                ".options" | ".option" | ".opt" => parse_options(&line, &mut circuit),
+                ".nodeset" => parse_nodeset(&line, &mut circuit)?,
+                // Read before the elements, so that DEFL and so on apply.
+                ".options" | ".option" | ".opt" => {}
                 ".temp" => parse_temp(&line, &mut circuit)?,
                 ".print" | ".plot" | ".save" | ".probe" | ".title" | ".width" | ".model" => {}
                 other => circuit.warnings.push(format!(
@@ -158,12 +231,18 @@ pub fn parse_in(text: &str, dir: Option<&std::path::Path>) -> Result<Circuit, Pa
             parse_switch(&line, &models, &mut circuit, &mut refs)?;
         } else if matches!(first.as_bytes()[0], b'd' | b'q' | b'm' | b'j') {
             parse_device(&line, &models, &mut circuit)?;
+        } else if first.as_bytes()[0] == b'o' {
+            parse_ltra(&line, &models, &mut circuit)?;
         } else {
             parse_element(&line, &mut circuit, &mut refs)?;
         }
     }
 
     resolve_refs(&mut circuit, &refs)?;
+    let gmin = circuit.options.gmin;
+    for d in &mut circuit.devices {
+        d.set_gmin(gmin);
+    }
     let temp = circuit.options.temp;
     circuit
         .set_temperature(temp)
@@ -219,6 +298,35 @@ pub fn parse_in(text: &str, dir: Option<&std::path::Path>) -> Result<Circuit, Pa
         check_output(&circuit, &tf.output, ".tf").map_err(fail)?;
         check_input_source(&circuit, &tf.input, ".tf").map_err(fail)?;
     }
+    if let Some(p) = &circuit.pz {
+        let fail = |message: String| ParseError {
+            line: pz_line,
+            message,
+        };
+        for n in [&p.in_pos, &p.in_neg, &p.out_pos, &p.out_neg] {
+            if !circuit.node_index.contains_key(n.as_str()) {
+                return Err(fail(format!(".pz node '{}' not found", n)));
+            }
+        }
+        if p.in_pos == p.in_neg {
+            return Err(fail(".pz input is shorted".into()));
+        }
+        if p.out_pos == p.out_neg {
+            return Err(fail(".pz output is shorted".into()));
+        }
+        if p.input == crate::circuit::PzInput::Voltage
+            && ((p.in_pos == p.out_pos && p.in_neg == p.out_neg)
+                || (p.in_pos == p.out_neg && p.in_neg == p.out_pos))
+        {
+            return Err(fail(".pz transfer function is unity".into()));
+        }
+    }
+    if let Some(s) = &circuit.sens {
+        check_output(&circuit, &s.output, ".sens").map_err(|message| ParseError {
+            line: sens_line,
+            message,
+        })?;
+    }
     for (spec, &line) in circuit.four.iter().zip(&four_lines) {
         for out in &spec.outputs {
             check_output(&circuit, out, ".four").map_err(|message| ParseError { line, message })?;
@@ -262,14 +370,45 @@ fn parse_model(line: &Line) -> Result<ModelCard, ParseError> {
         err(
             line,
             format!(
-                "model type '{}' is not supported (use D, NPN, PNP, NJF, PJF, NMOS, PMOS, SW or CSW)",
+                "model type '{}' is not supported (use D, NPN, PNP, NJF, PJF, NMOS, PMOS, VDMOS, SW or CSW)",
                 t[2]
             ),
         )
     })?;
     let mut params = Vec::new();
+    if t[2] == "vdmosp" {
+        params.push(("pchan".to_string(), 1.0));
+    }
     let mut i = 3;
     while i < t.len() {
+        const LTRA_FLAGS: [&str; 10] = [
+            "ltra",
+            "nocontrol",
+            "steplimit",
+            "nosteplimit",
+            "lininterp",
+            "quadinterp",
+            "mixedinterp",
+            "truncnr",
+            "truncdontcut",
+            "print",
+        ];
+        if (kind == ModelType::Vdmos && (t[i] == "pchan" || t[i] == "nchan"))
+            || (kind == ModelType::Ltra && LTRA_FLAGS.contains(&t[i].as_str()))
+        {
+            // VDMOS channel-type flags.
+            params.push((t[i].clone(), 1.0));
+            i += 1;
+            continue;
+        }
+        if kind == ModelType::Vdmos
+            && t[i] == "mfg"
+            && t.get(i + 1).map(String::as_str) == Some("=")
+        {
+            // Manufacturer name (text): ignored, as ngspice does.
+            i += 3;
+            continue;
+        }
         if t.get(i + 1).map(String::as_str) != Some("=") {
             return Err(err(
                 line,
@@ -293,11 +432,11 @@ fn parse_model(line: &Line) -> Result<ModelCard, ParseError> {
     }
     if matches!(kind, ModelType::Nmos | ModelType::Pmos) {
         if let Some((_, level)) = params.iter().find(|(k, _)| k == "level") {
-            if ![1.0, 3.0, 8.0, 49.0].contains(level) {
+            if ![1.0, 2.0, 3.0, 6.0, 8.0, 9.0, 49.0].contains(level) {
                 return Err(err(
                     line,
                     format!(
-                        "model '{}': MOSFET level {} is not supported (use 1, 3, or 8 / 49 for BSIM3)",
+                        "model '{}': MOSFET level {} is not supported (use 1, 2, 3, 6, 9, or 8 / 49 for BSIM3)",
                         t[1], level
                     ),
                 ));
@@ -362,7 +501,7 @@ fn parse_switch(
         threshold: 0.0,
         hysteresis: 0.0,
         gon: 1.0,
-        goff: crate::analysis::mna::GMIN,
+        goff: c.options.gmin,
     };
     for (k, v) in &card.params {
         match k.as_str() {
@@ -409,10 +548,22 @@ fn parse_device(
     let t = &line.tokens;
     let name = t[0].clone();
     let letter = name.as_bytes()[0];
+    // A MOSFET whose fourth token names a VDMOS model has three nodes.
+    let vdmos = letter == b'm'
+        && t.get(4)
+            .and_then(|n| models.get(n))
+            .is_some_and(|m| m.kind == ModelType::Vdmos);
+    if letter == b'm' && !vdmos && t.iter().any(|x| x == "thermal") {
+        return Err(err(
+            line,
+            "VDMOS self-heating (THERMAL, with junction and case nodes) is not supported",
+        ));
+    }
     let (min_nodes, what) = match letter {
         b'd' => (2, "diode"),
         b'q' => (3, "BJT"),
         b'j' => (3, "JFET"),
+        _ if vdmos => (3, "VDMOS"),
         _ => (4, "MOSFET"),
     };
     let model_at = match letter {
@@ -436,6 +587,7 @@ fn parse_device(
         b'd' => &[ModelType::D],
         b'q' => &[ModelType::Npn, ModelType::Pnp],
         b'j' => &[ModelType::Njf, ModelType::Pjf],
+        _ if vdmos => &[ModelType::Vdmos],
         _ => &[ModelType::Nmos, ModelType::Pmos],
     };
     if !expected.contains(&card.kind) {
@@ -448,22 +600,24 @@ fn parse_device(
         ));
     }
     let nodes: Vec<usize> = t[1..=min_nodes].iter().map(|n| c.node(n)).collect();
-    if model_at > min_nodes + 1 {
-        c.warnings.push(format!(
-            "line {}: substrate node of '{}' is ignored",
-            line.number, name
-        ));
-    }
+    // A BJT's substrate node (ground when not given).
+    let substrate = if model_at > min_nodes + 1 {
+        c.node(&t[4])
+    } else {
+        0
+    };
     let rest = &t[model_at + 1..];
 
-    // Positional area, then keyword parameters; OFF only affects SPICE's
-    // initial guess and is accepted.
+    // Positional area, then keyword parameters; OFF holds the device's
+    // junctions at zero while the operating point is first set up.
     let mut area = 1.0;
+    let mut off = false;
     let mut keys: HashMap<String, f64> = HashMap::new();
     let mut i = 0;
     while i < rest.len() {
         let tok = rest[i].as_str();
         if tok == "off" {
+            off = true;
             i += 1;
         } else if rest.get(i + 1).map(String::as_str) == Some("=") {
             let v = value(line, rest.get(i + 2), &format!("value of {}", tok))?;
@@ -486,8 +640,17 @@ fn parse_device(
         b'm' if bsim3 => &[
             "l", "w", "ad", "as", "pd", "ps", "nrd", "nrs", "m", "delvto", "mulu0",
         ],
+        b'm' if vdmos => &["m"],
         b'm' => &["l", "w", "ad", "as", "pd", "ps", "nrd", "nrs", "m"],
         b'j' => &["m", "ic-vds", "ic-vgs"],
+        b'q' if card
+            .params
+            .iter()
+            .any(|(k, v)| k == "level" && (*v == 4.0 || *v == 9.0)) =>
+        {
+            &["m"]
+        }
+        b'q' => &["areab", "areac"],
         _ => &[],
     };
     if let Some(k) = keys.keys().find(|k| !allowed.contains(&k.as_str())) {
@@ -498,71 +661,20 @@ fn parse_device(
     }
 
     let mut warnings = Vec::new();
-    let kind = match letter {
-        b'd' => DeviceKind::Diode(Diode::nominal(
-            DiodeModel::from_card(card, &mut warnings),
-            area,
-        )),
-        b'q' => DeviceKind::Bjt(Bjt::nominal(BjtModel::from_card(card, &mut warnings), area)),
-        b'j' => {
-            let m = keys.get("m").copied().unwrap_or(1.0);
-            if m <= 0.0 {
-                return Err(err(line, format!("JFET '{}': M must be positive", name)));
-            }
-            DeviceKind::Jfet(Jfet::nominal(
-                JfetModel::from_card(card, &mut warnings),
-                area,
-                m,
-            ))
-        }
-        _ if bsim3 => {
-            let d = Bsim3Instance::default();
-            let k = |n: &str, dflt: f64| keys.get(n).copied().unwrap_or(dflt);
-            let inst = Bsim3Instance {
-                l: k("l", d.l),
-                w: k("w", d.w),
-                ad: k("ad", d.ad),
-                as_: k("as", d.as_),
-                pd: k("pd", d.pd),
-                ps: k("ps", d.ps),
-                nrd: k("nrd", d.nrd),
-                nrs: k("nrs", d.nrs),
-                m: k("m", d.m),
-                delvto: k("delvto", d.delvto),
-                mulu0: k("mulu0", d.mulu0),
-            };
-            if inst.m <= 0.0 {
-                return Err(err(line, format!("MOSFET '{}': M must be positive", name)));
-            }
-            let model = Bsim3Model::from_card(card, &mut warnings).map_err(|e| err(line, e))?;
-            let dev = Bsim3::new(model, inst)
-                .map_err(|e| err(line, format!("MOSFET '{}': {}", name, e)))?;
-            DeviceKind::Bsim3(Box::new(dev))
-        }
-        _ => {
-            let k = |n: &str, d: f64| keys.get(n).copied().unwrap_or(d);
-            let mut m = Mosfet::nominal(
-                MosModel::from_card(card, &mut warnings),
-                k("w", 100e-6),
-                k("l", 100e-6),
-                k("ad", 0.0),
-                k("as", 0.0),
-                k("pd", 0.0),
-                k("ps", 0.0),
-            );
-            m.m = k("m", 1.0);
-            if m.m <= 0.0 {
-                return Err(err(line, format!("MOSFET '{}': M must be positive", name)));
-            }
-            if !m.geometry_ok() {
-                return Err(err(
-                    line,
-                    format!("MOSFET '{}' has a non-positive effective W or L", name),
-                ));
-            }
-            DeviceKind::Mosfet(m)
-        }
+    let source = crate::devices::DeviceSource {
+        letter,
+        bsim3,
+        card: card.clone(),
+        keys: keys.clone(),
+        area,
+        defaults: [
+            c.options.defw,
+            c.options.defl,
+            c.options.defad,
+            c.options.defas,
+        ],
     };
+    let kind = build_device_kind(&source, &name, &mut warnings).map_err(|e| err(line, e))?;
     for w in warnings {
         if !c.warnings.contains(&w) {
             c.warnings.push(w);
@@ -583,11 +695,14 @@ fn parse_device(
             series_temp(c, rc, (m.trc1, m.trc2), m.tnom, inst_temp, dtemp);
             nodes[2] = series_resistor(c, &name, nodes[2], "emitter", "re", re);
             series_temp(c, re, (m.tre1, m.tre2), m.tnom, inst_temp, dtemp);
+            // Terminals: c b e, external base (the base itself without
+            // RB), substrate.
+            let external = nodes[1];
             if b.has_base_resistance() {
-                let external = nodes[1];
                 nodes[1] = c.node(&format!("{}#base", name));
-                nodes.push(external);
             }
+            nodes.push(external);
+            nodes.push(substrate);
         }
         DeviceKind::Mosfet(m) => {
             // ngspice: RD (or RSH times NRD squares), divided by M.
@@ -599,8 +714,10 @@ fn parse_device(
                     md.rsh * squares / m.m
                 }
             };
-            let rd = series(md.rd, keys.get("nrd").copied().unwrap_or(1.0));
-            let rs = series(md.rs, keys.get("nrs").copied().unwrap_or(1.0));
+            // Level 6 makes no internal node for RSH without NRD / NRS.
+            let squares = if md.level == 6 { 0.0 } else { 1.0 };
+            let rd = series(md.rd, keys.get("nrd").copied().unwrap_or(squares));
+            let rs = series(md.rs, keys.get("nrs").copied().unwrap_or(squares));
             nodes[0] = series_resistor(c, &name, nodes[0], "drain", "rd", rd);
             series_temp(c, rd, (0.0, 0.0), None, inst_temp, dtemp);
             nodes[2] = series_resistor(c, &name, nodes[2], "source", "rs", rs);
@@ -619,12 +736,207 @@ fn parse_device(
             nodes[0] = series_resistor(c, &name, nodes[0], "drain", "rd", rd);
             nodes[2] = series_resistor(c, &name, nodes[2], "source", "rs", rs);
         }
+        DeviceKind::Vbic(q) => {
+            // ngspice: RCX, RBX, RE, RS divided by AREA * M, with power-law
+            // temperature dependence from VBIC's own TNOM; CBEO and CBCO
+            // between the external terminals; CI, BP and BI always internal.
+            let p = q.model.p.clone();
+            let s = q.area * q.m;
+            let (cn, bn, en) = (nodes[0], nodes[1], nodes[2]);
+            let tnom = Some(p[0] + crate::devices::temp::CELSIUS0);
+            let dt = dtemp + p[105];
+            let mut series = |node, suffix, rname, r: f64, x: f64| {
+                let n = series_resistor(c, &name, node, suffix, rname, r);
+                if r > 0.0 {
+                    c.resistor_temps.push(ResistorTemp {
+                        element: c.elements.len() - 1,
+                        r,
+                        tc1: 0.0,
+                        tc2: 0.0,
+                        tce: None,
+                        xpow: Some(x),
+                        temp: inst_temp,
+                        dtemp: dt,
+                        tnom,
+                    });
+                }
+                n
+            };
+            let cx = series(cn, "collector", "rc", p[1] / s, p[91]);
+            let bx = series(bn, "base", "rb", p[6] / s, p[92]);
+            let ei = series(en, "emitter", "re", p[8] / s, p[66]);
+            let si = series(substrate, "substrate", "rs", p[9] / s, p[69]);
+            for (cname, a, b, cap) in [("cbeo", bn, en, p[15] * s), ("cbco", bn, cn, p[20] * s)] {
+                if cap > 0.0 {
+                    c.elements.push(Element {
+                        name: format!("{}#{}", name, cname),
+                        pos: a,
+                        neg: b,
+                        kind: ElementKind::Capacitor { c: cap, ic: None },
+                    });
+                }
+            }
+            let ci = c.node(&format!("{}#collCI", name));
+            let bp = c.node(&format!("{}#baseBP", name));
+            let bi = c.node(&format!("{}#baseBI", name));
+            nodes = vec![bi, ci, ei, bx, cx, bp, si, en];
+        }
+        DeviceKind::Vdmos(v) => {
+            // ngspice: conductances M / R; RDS (1e-15 S when not given)
+            // from drain to source; the body diode from the source
+            // (through RB) to the drain.
+            let md = &v.model;
+            let (d, s) = (nodes[0], nodes[2]);
+            let rds = match md.rds {
+                Some(r) if r > 0.0 => r / v.m,
+                _ => 1e15,
+            };
+            c.elements.push(Element {
+                name: format!("{}#rds", name),
+                pos: d,
+                neg: s,
+                kind: ElementKind::Resistor { r: rds },
+            });
+            let tnom = md.tnom;
+            let rg = md.rg / v.m;
+            nodes[1] = series_resistor(c, &name, nodes[1], "gate", "rg", rg);
+            series_temp(c, rg, (md.trg1, md.trg2), tnom, inst_temp, dtemp);
+            let rs = md.rs / v.m;
+            nodes[2] = series_resistor(c, &name, s, "source", "rs", rs);
+            series_temp(c, rs, (md.trs1, md.trs2), tnom, inst_temp, dtemp);
+            if md.rd > 0.0 {
+                nodes[0] = c.node(&format!("{}#drain", name));
+            }
+            nodes.push(d);
+            nodes.push(s);
+            let rb = md.rb / v.m;
+            let anode = series_resistor(c, &name, s, "body", "rb", rb);
+            series_temp(c, rb, (md.trb1, md.trb2), tnom, inst_temp, dtemp);
+            let mut w = Vec::new();
+            let card = md.body_diode_card(&name);
+            let mut diode = Diode::nominal(DiodeModel::from_card(&card, &mut w), v.m);
+            diode.quiet = true;
+            // The diode points from source to drain in n-channel devices.
+            let ends = if md.polarity > 0.0 {
+                vec![anode, d]
+            } else {
+                vec![d, anode]
+            };
+            let mut body = Device::new(format!("{}#body", name), ends, DeviceKind::Diode(diode))
+                .map_err(|e| err(line, e))?;
+            body.temp = inst_temp;
+            body.dtemp = dtemp;
+            body.off = off;
+            c.devices.push(body);
+        }
     }
     let mut dev = Device::new(name, nodes, kind).map_err(|e| err(line, e))?;
     dev.temp = inst_temp;
     dev.dtemp = dtemp;
+    dev.off = off;
+    dev.source = Some(Box::new(source));
     c.devices.push(dev);
     Ok(())
+}
+
+/// The device kind (at its card's nominal temperature) from its card and
+/// instance parameters: used when parsing, and to rebuild a device with
+/// one parameter perturbed (`.sens`).
+pub(crate) fn build_device_kind(
+    src: &crate::devices::DeviceSource,
+    name: &str,
+    warnings: &mut Vec<String>,
+) -> Result<DeviceKind, String> {
+    let (letter, bsim3, card, keys, area) = (src.letter, src.bsim3, &src.card, &src.keys, src.area);
+
+    Ok(match letter {
+        b'd' => DeviceKind::Diode(Diode::nominal(DiodeModel::from_card(card, warnings), area)),
+        b'q' if card
+            .params
+            .iter()
+            .any(|(k, v)| k == "level" && (*v == 4.0 || *v == 9.0)) =>
+        {
+            let m = keys.get("m").copied().unwrap_or(1.0);
+            if m <= 0.0 {
+                return Err(format!("VBIC '{}': M must be positive", name));
+            }
+            DeviceKind::Vbic(crate::devices::vbic::Vbic::nominal(
+                crate::devices::vbic::VbicModel::from_card(card, warnings),
+                area,
+                m,
+            ))
+        }
+        b'q' => {
+            let mut b = Bjt::nominal(BjtModel::from_card(card, warnings), area);
+            b.areab = keys.get("areab").copied().unwrap_or(area);
+            b.areac = keys.get("areac").copied().unwrap_or(area);
+            DeviceKind::Bjt(b)
+        }
+        b'm' if card.kind == crate::devices::ModelType::Vdmos => {
+            let m = keys.get("m").copied().unwrap_or(1.0);
+            if m <= 0.0 {
+                return Err(format!("VDMOS '{}': M must be positive", name));
+            }
+            DeviceKind::Vdmos(crate::devices::vdmos::Vdmos::nominal(
+                crate::devices::vdmos::VdmosModel::from_card(card, warnings),
+                m,
+            ))
+        }
+        b'j' => {
+            let m = keys.get("m").copied().unwrap_or(1.0);
+            if m <= 0.0 {
+                return Err(format!("JFET '{}': M must be positive", name));
+            }
+            DeviceKind::Jfet(Jfet::nominal(JfetModel::from_card(card, warnings), area, m))
+        }
+        _ if bsim3 => {
+            let d = Bsim3Instance::default();
+            let k = |n: &str, dflt: f64| keys.get(n).copied().unwrap_or(dflt);
+            let inst = Bsim3Instance {
+                l: k("l", d.l),
+                w: k("w", d.w),
+                ad: k("ad", d.ad),
+                as_: k("as", d.as_),
+                pd: k("pd", d.pd),
+                ps: k("ps", d.ps),
+                nrd: k("nrd", d.nrd),
+                nrs: k("nrs", d.nrs),
+                m: k("m", d.m),
+                delvto: k("delvto", d.delvto),
+                mulu0: k("mulu0", d.mulu0),
+            };
+            if inst.m <= 0.0 {
+                return Err(format!("MOSFET '{}': M must be positive", name));
+            }
+            let model = Bsim3Model::from_card(card, warnings).map_err(|e| e.to_string())?;
+            let dev = Bsim3::new(model, inst).map_err(|e| format!("MOSFET '{}': {}", name, e))?;
+            DeviceKind::Bsim3(Box::new(dev))
+        }
+        _ => {
+            let k = |n: &str, d: f64| keys.get(n).copied().unwrap_or(d);
+            let [defw, defl, defad, defas] = src.defaults;
+            let mut m = Mosfet::nominal(
+                MosModel::from_card(card, warnings),
+                k("w", defw),
+                k("l", defl),
+                k("ad", defad),
+                k("as", defas),
+                k("pd", 0.0),
+                k("ps", 0.0),
+            );
+            m.m = k("m", 1.0);
+            if m.m <= 0.0 {
+                return Err(format!("MOSFET '{}': M must be positive", name));
+            }
+            if !m.geometry_ok() {
+                return Err(format!(
+                    "MOSFET '{}' has a non-positive effective W or L",
+                    name
+                ));
+            }
+            DeviceKind::Mosfet(m)
+        }
+    })
 }
 
 /// For a series resistance `r > 0` of device `dev` at terminal node `node`,
@@ -657,6 +969,164 @@ fn series_resistor(
 /// (also `V1=` `I1=` `V2=` `I2=`). Each port is a `Z0` resistor to an
 /// internal node `name#int1` / `name#int2` and a delayed source from there
 /// to the port's negative terminal (branches `name#i1` / `name#i2`).
+/// `Oname N1+ N1- N2+ N2- model [V1= I1= V2= I2= | IC=v1, i1, v2, i2]`
+/// with `.model name LTRA(R= L= G= C= LEN= ...)`.
+fn parse_ltra(
+    line: &Line,
+    models: &HashMap<String, ModelCard>,
+    c: &mut Circuit,
+) -> Result<(), ParseError> {
+    use crate::analysis::ltra::{Interp, LtraLine};
+    let t = &line.tokens;
+    let name = t[0].clone();
+    if t.len() < 6 {
+        return Err(err(
+            line,
+            format!("'{}' expects N1+ N1- N2+ N2- MODEL", name),
+        ));
+    }
+    let card = models
+        .get(&t[5])
+        .ok_or_else(|| err(line, format!("{}: model '{}' not found", name, t[5])))?;
+    if card.kind != ModelType::Ltra {
+        return Err(err(
+            line,
+            format!("{}: model '{}' is not an LTRA model", name, t[5]),
+        ));
+    }
+    let mut ic = [0.0; 4];
+    let mut i = 6;
+    while i < t.len() {
+        let key = t[i].as_str();
+        if t.get(i + 1).map(String::as_str) != Some("=") {
+            return Err(err(line, format!("unexpected parameter '{}'", key)));
+        }
+        if key == "ic" {
+            let mut n = 0;
+            i += 2;
+            while n < 4 && i < t.len() && t.get(i + 1).map(String::as_str) != Some("=") {
+                ic[n] = value(line, t.get(i), "IC value")?;
+                n += 1;
+                i += 1;
+            }
+            continue;
+        }
+        let v = value(line, t.get(i + 2), key)?;
+        match key {
+            "v1" => ic[0] = v,
+            "i1" => ic[1] = v,
+            "v2" => ic[2] = v,
+            "i2" => ic[3] = v,
+            _ => {
+                return Err(err(
+                    line,
+                    format!(
+                        "lossy line '{}': parameter '{}' is not supported",
+                        name, key
+                    ),
+                ))
+            }
+        }
+        i += 3;
+    }
+    let get = |k: &str| {
+        card.params
+            .iter()
+            .rev()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| *v)
+    };
+    let flag = |k: &str| get(k).is_some_and(|v| v != 0.0);
+    let len = get("len").ok_or_else(|| {
+        err(
+            line,
+            format!("{}: lossy line length LEN must be given", card.name),
+        )
+    })?;
+    for (k, v) in &card.params {
+        if !matches!(
+            k.as_str(),
+            "r" | "l"
+                | "g"
+                | "c"
+                | "len"
+                | "rel"
+                | "abs"
+                | "nocontrol"
+                | "steplimit"
+                | "nosteplimit"
+                | "lininterp"
+                | "quadinterp"
+                | "mixedinterp"
+                | "truncnr"
+                | "truncdontcut"
+                | "compactrel"
+                | "compactabs"
+                | "ltra"
+                | "print"
+                | "nl"
+                | "f"
+        ) {
+            c.warnings.push(format!(
+                "model '{}': parameter '{}' (= {}) is not supported and was ignored",
+                card.name, k, v
+            ));
+        }
+    }
+    let opt = c.options;
+    let mut l = LtraLine::new(
+        get("r").unwrap_or(0.0),
+        get("l").unwrap_or(0.0),
+        get("g").unwrap_or(0.0),
+        get("c").unwrap_or(0.0),
+        len,
+        opt.reltol,
+        opt.abstol,
+    )
+    .map_err(|e| err(line, format!("{}: {}", card.name, e)))?;
+    l.reltol = get("rel").unwrap_or(1.0);
+    l.abstol = get("abs").unwrap_or(1.0);
+    if let Some(v) = get("compactrel").filter(|&v| v != 0.0) {
+        l.st_reltol = v;
+    }
+    if let Some(v) = get("compactabs").filter(|&v| v != 0.0) {
+        l.st_abstol = v;
+    }
+    l.step_limit = !flag("nosteplimit");
+    l.trunc_dont_cut = flag("truncdontcut");
+    l.interp = if flag("lininterp") {
+        Interp::Linear
+    } else if flag("mixedinterp") {
+        Interp::Mixed
+    } else {
+        Interp::Quadratic
+    };
+    l.ic = ic;
+    l.derive();
+    let nodes: Vec<_> = t[1..5].iter().map(|n| c.node(n)).collect();
+    let (p1, n1, p2, n2) = (nodes[0], nodes[1], nodes[2], nodes[3]);
+    let port1 = c.elements.len();
+    let port2 = port1 + 1;
+    for (suffix, pos, neg, cp, cn, partner, first) in [
+        ("i1", p1, n1, p2, n2, port2, true),
+        ("i2", p2, n2, p1, n1, port1, false),
+    ] {
+        c.elements.push(Element {
+            name: format!("{}#{}", name, suffix),
+            pos,
+            neg,
+            kind: ElementKind::Ltra {
+                cp,
+                cn,
+                partner,
+                first,
+                line: Box::new(l.clone()),
+            },
+        });
+    }
+    Ok(())
+}
+
 fn parse_tline(line: &Line, c: &mut Circuit) -> Result<(), ParseError> {
     let t = &line.tokens;
     let name = t[0].clone();
@@ -779,6 +1249,7 @@ fn series_temp(
             tc1: tc.0,
             tc2: tc.1,
             tce: None,
+            xpow: None,
             temp,
             dtemp,
             tnom,
@@ -917,10 +1388,17 @@ fn parse_element(
 
     let kind = match letter {
         b'r' | b'c' | b'l' => {
-            let (v, ic, rt) = passive_value(line, letter, rest)?;
+            let (v, ic, rt, temper) = passive_value(line, letter, rest)?;
             if let Some(mut rt) = rt {
                 rt.element = c.elements.len();
                 c.resistor_temps.push(rt);
+            }
+            if let Some((expr, factor)) = temper {
+                c.temper_values.push(crate::circuit::TemperValue {
+                    element: c.elements.len(),
+                    expr,
+                    factor,
+                });
             }
             match letter {
                 b'r' => {
@@ -944,13 +1422,39 @@ fn parse_element(
                 }
             }
         }
-        b'v' => {
-            let (wave, ac, dc) = parse_source(line, rest)?;
-            ElementKind::VoltageSource { wave, ac, dc }
-        }
-        b'i' => {
-            let (wave, ac, dc) = parse_source(line, rest)?;
-            ElementKind::CurrentSource { wave, ac, dc }
+        b'v' | b'i' => {
+            // DISTOF1 / DISTOF2 [MAG [PHASE]] inputs of `.disto`.
+            let mut kept = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                let which = match rest[i].as_str() {
+                    "distof1" => 1,
+                    "distof2" => 2,
+                    _ => {
+                        kept.push(rest[i].clone());
+                        i += 1;
+                        continue;
+                    }
+                };
+                i += 1;
+                let mut vals = Vec::new();
+                while i < rest.len() && vals.len() < 2 && parse_value(&rest[i]).is_some() {
+                    vals.push(parse_value(&rest[i]).unwrap());
+                    i += 1;
+                }
+                c.disto_sources.push(crate::analysis::disto::DistoSource {
+                    element: c.elements.len(),
+                    which,
+                    mag: vals.first().copied().unwrap_or(1.0),
+                    phase: vals.get(1).copied().unwrap_or(0.0),
+                });
+            }
+            let (wave, ac, dc) = parse_source(line, &kept)?;
+            if letter == b'v' {
+                ElementKind::VoltageSource { wave, ac, dc }
+            } else {
+                ElementKind::CurrentSource { wave, ac, dc }
+            }
         }
         _ => unreachable!(),
     };
@@ -1003,7 +1507,7 @@ fn behavioral_inputs(
             Some(input(&mut inputs, BInput::Branch(usize::MAX - k)))
         }
         Expr::Var(v) if v == "time" => Some(input(&mut inputs, BInput::Time)),
-        Expr::Var(v) if v == "temper" => Some(Expr::Num(27.0)),
+        Expr::Var(v) if v == "temper" => Some(input(&mut inputs, BInput::Temper)),
         Expr::Var(v) if v == "hertz" => Some(Expr::Num(0.0)),
         Expr::Var(v) if v != "pi" && v != "e" => {
             failure.get_or_insert(format!("unknown name '{}' in expression", v));
@@ -1216,13 +1720,34 @@ fn parse_nonlinear_controlled(
 /// the multiplier `M=` (parallel copies) and, for resistors, by `SCALE=`;
 /// `TC1=`/`TC2=` (temperature coefficients, no effect at the nominal
 /// temperature) are accepted. Returns the value and `IC=`.
+#[allow(clippy::type_complexity)]
 fn passive_value(
     line: &Line,
     letter: u8,
     rest: &[String],
-) -> Result<(f64, Option<f64>, Option<ResistorTemp>), ParseError> {
+) -> Result<
+    (
+        f64,
+        Option<f64>,
+        Option<ResistorTemp>,
+        Option<(crate::expr::Expr, f64)>,
+    ),
+    ParseError,
+> {
     let key = (letter as char).to_string();
     let mut v = None;
+    // A value expression that reads `temper` (left in braces by the front
+    // end): evaluated at 27 C here, again at each circuit temperature.
+    let mut temper: Option<crate::expr::Expr> = None;
+    let mut main_value = |tok: Option<&String>, what: &str| -> Result<f64, ParseError> {
+        if let Some(t) = tok.filter(|t| t.starts_with('{')) {
+            let e = brace_expr(line, Some(t))?;
+            let x = eval_temper(&e, crate::devices::TNOM).map_err(|m| err(line, m))?;
+            temper = Some(e);
+            return Ok(x);
+        }
+        value(line, tok, what)
+    };
     let mut ic = None;
     let mut m = 1.0;
     let mut scale = 1.0;
@@ -1232,6 +1757,7 @@ fn passive_value(
         tc1: 0.0,
         tc2: 0.0,
         tce: None,
+        xpow: None,
         temp: None,
         dtemp: 0.0,
         tnom: None,
@@ -1241,7 +1767,12 @@ fn passive_value(
     while i < rest.len() {
         if rest.get(i + 1).map(String::as_str) == Some("=") {
             let k = rest[i].as_str();
-            let x = value(line, rest.get(i + 2), k)?;
+            let is_main = k == key || (letter == b'r' && k == "resistance");
+            let x = if is_main {
+                main_value(rest.get(i + 2), k)?
+            } else {
+                value(line, rest.get(i + 2), k)?
+            };
             match k {
                 "ic" if letter != b'r' => ic = Some(x),
                 "m" => m = x,
@@ -1257,8 +1788,7 @@ fn passive_value(
             }
             i += 3;
         } else if i == 0 && v.is_none() {
-            v = Some(value(
-                line,
+            v = Some(main_value(
                 Some(&rest[0]),
                 &format!("{} value", key.to_uppercase()),
             )?);
@@ -1277,15 +1807,31 @@ fn passive_value(
         return Err(err(line, "M must be positive"));
     }
     // M parallel copies: R and L divide, C multiplies.
-    let v = match letter {
-        b'c' => v * scale * m,
-        _ => v * scale / m,
+    let factor = match letter {
+        b'c' => scale * m,
+        _ => scale / m,
     };
+    let v = v * factor;
     if rt.temp.is_some() {
         rt.dtemp = 0.0;
     }
     rt.r = v;
-    Ok((v, ic, has_temp.then_some(rt)))
+    Ok((v, ic, has_temp.then_some(rt), temper.map(|e| (e, factor))))
+}
+
+/// Value of an element expression that may read `temper`, at circuit
+/// temperature `temp` (K).
+pub(crate) fn eval_temper(e: &crate::expr::Expr, temp: f64) -> Result<f64, String> {
+    let t = temp - crate::devices::temp::CELSIUS0;
+    let v = e.eval(
+        &|n| (n == "temper").then_some(t),
+        &crate::expr::Funcs::new(),
+    )?;
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err("element value expression is not finite".to_string())
+    }
 }
 
 /// Linear controlled sources: `E`/`G` `N+ N- NC+ NC- GAIN`, `F`/`H`
@@ -1600,6 +2146,34 @@ fn parse_ac(line: &Line, c: &mut Circuit) -> Result<(), ParseError> {
 
 /// The `DEC|OCT|LIN N FSTART FSTOP` frequency sweep of `.ac` and `.noise`
 /// (`t` holds exactly those four tokens; `what` names the directive).
+/// `.disto DEC|OCT|LIN N FSTART FSTOP [F2OVERF1]`.
+fn parse_disto(line: &Line, c: &mut Circuit) -> Result<(), ParseError> {
+    let usage = ".disto expects DEC|OCT|LIN N FSTART FSTOP [F2OVERF1]";
+    let t = &line.tokens[1..];
+    if t.len() < 4 || t.len() > 5 {
+        return Err(err(line, usage));
+    }
+    let s = parse_sweep(line, &t[..4], ".disto", usage)?;
+    let f2overf1 = match t.get(4) {
+        Some(_) => {
+            let r = value(line, t.get(4), ".disto F2OVERF1")?;
+            if !(r > 0.0 && r < 1.0) {
+                return Err(err(line, ".disto F2OVERF1 must lie between 0 and 1"));
+            }
+            Some(r)
+        }
+        None => None,
+    };
+    c.disto = Some(crate::analysis::disto::DistoSpec {
+        variation: s.variation,
+        points: s.points,
+        fstart: s.fstart,
+        fstop: s.fstop,
+        f2overf1,
+    });
+    Ok(())
+}
+
 fn parse_sweep(line: &Line, t: &[String], what: &str, usage: &str) -> Result<AcSpec, ParseError> {
     let variation = match t[0].as_str() {
         "dec" => AcVariation::Dec,
@@ -1769,6 +2343,84 @@ fn parse_tf(line: &Line, c: &mut Circuit) -> Result<(), ParseError> {
     Ok(())
 }
 
+/// `.pz IN+ IN- OUT+ OUT- VOL|CUR POL|ZER|PZ`
+fn parse_pz(line: &Line, c: &mut Circuit) -> Result<(), ParseError> {
+    let t = &line.tokens[1..];
+    let usage = ".pz expects IN+ IN- OUT+ OUT- VOL|CUR POL|ZER|PZ";
+    if t.len() != 6 {
+        return Err(err(line, usage));
+    }
+    let input = match t[4].as_str() {
+        "vol" => crate::circuit::PzInput::Voltage,
+        "cur" => crate::circuit::PzInput::Current,
+        _ => return Err(err(line, usage)),
+    };
+    let (poles, zeros) = match t[5].as_str() {
+        "pol" => (true, false),
+        "zer" => (false, true),
+        "pz" => (true, true),
+        _ => return Err(err(line, usage)),
+    };
+    let norm = |n: &String| {
+        if n == "gnd" {
+            "0".to_string()
+        } else {
+            n.clone()
+        }
+    };
+    if c.pz.is_some() {
+        c.warnings.push(format!(
+            "line {}: only the last .pz line is used",
+            line.number
+        ));
+    }
+    c.pz = Some(crate::circuit::PzSpec {
+        in_pos: norm(&t[0]),
+        in_neg: norm(&t[1]),
+        out_pos: norm(&t[2]),
+        out_neg: norm(&t[3]),
+        input,
+        poles,
+        zeros,
+    });
+    Ok(())
+}
+
+/// `.sens V(OUT[,REF])|I(VSRC) [AC DEC|OCT|LIN N FSTART FSTOP]`
+fn parse_sens(line: &Line, c: &mut Circuit) -> Result<(), ParseError> {
+    let t = &line.tokens[1..];
+    let usage =
+        ".sens expects V(OUT[,REF]) or I(VSRC), then optionally AC DEC|OCT|LIN N FSTART FSTOP";
+    // `v(a) ac ...` and `v(a,b)` tokenize alike: `ac`/`dc` after the node
+    // is the keyword.
+    let kw = t
+        .iter()
+        .skip(2)
+        .position(|w| w == "ac" || w == "dc")
+        .map_or(t.len(), |k| k + 2);
+    let (output, used) = parse_output_var(&t[..kw], true).ok_or_else(|| err(line, usage))?;
+    if used != kw {
+        return Err(err(line, usage));
+    }
+    let rest = &t[used..];
+    let ac = match rest {
+        [] => None,
+        [kw, sweep @ ..] if kw == "ac" && sweep.len() == 4 => {
+            Some(parse_sweep(line, sweep, ".sens", usage)?)
+        }
+        [kw] if kw == "dc" => None,
+        _ => return Err(err(line, usage)),
+    };
+    if c.sens.is_some() {
+        c.warnings.push(format!(
+            "line {}: only the last .sens line is used",
+            line.number
+        ));
+    }
+    c.sens = Some(crate::circuit::SensSpec { output, ac });
+    Ok(())
+}
+
 /// `.four FREQ OV1 [OV2 ...]`
 fn parse_four(line: &Line, c: &mut Circuit) -> Result<(), ParseError> {
     let t = &line.tokens[1..];
@@ -1831,20 +2483,47 @@ fn check_output(c: &Circuit, out: &OutputVar, what: &str) -> Result<(), String> 
 }
 
 fn parse_ic(line: &Line, c: &mut Circuit) -> Result<(), ParseError> {
-    // Tokens look like: v node = value [v node = value ...]
-    let t = &line.tokens[1..];
-    if !t.len().is_multiple_of(4) {
-        return Err(err(line, ".ic expects V(node)=value entries"));
-    }
-    for chunk in t.chunks(4) {
-        if chunk[0] != "v" || chunk[2] != "=" {
-            return Err(err(line, ".ic expects V(node)=value entries"));
-        }
-        let node = c.node(&chunk[1]);
-        let v = value(line, Some(&chunk[3]), "initial voltage")?;
+    for (node, v) in node_values(line, c, ".ic")? {
+        c.initial_conditions.retain(|&(n, _)| n != node);
         c.initial_conditions.push((node, v));
     }
     Ok(())
+}
+
+/// `.nodeset V(node)=value ...`: initial guesses that hold the nodes while
+/// the operating point is first set up, as ngspice does.
+fn parse_nodeset(line: &Line, c: &mut Circuit) -> Result<(), ParseError> {
+    for (node, v) in node_values(line, c, ".nodeset")? {
+        c.nodesets.retain(|&(n, _)| n != node);
+        c.nodesets.push((node, v));
+    }
+    Ok(())
+}
+
+/// The `V(node)=value` entries of `.ic` or `.nodeset` (ground is skipped).
+fn node_values(
+    line: &Line,
+    c: &mut Circuit,
+    what: &str,
+) -> Result<Vec<(crate::circuit::NodeId, f64)>, ParseError> {
+    // Tokens look like: v node = value [v node = value ...]
+    let t = &line.tokens[1..];
+    let usage = format!("{} expects V(node)=value entries", what);
+    if !t.len().is_multiple_of(4) {
+        return Err(err(line, usage));
+    }
+    let mut out = Vec::new();
+    for chunk in t.chunks(4) {
+        if chunk[0] != "v" || chunk[2] != "=" {
+            return Err(err(line, usage));
+        }
+        let node = c.node(&chunk[1]);
+        let v = value(line, Some(&chunk[3]), "node voltage")?;
+        if node != 0 {
+            out.push((node, v));
+        }
+    }
+    Ok(out)
 }
 
 /// `.temp T1 [T2 ...]` (Celsius). ngspice repeats the analyses at each
@@ -1917,14 +2596,59 @@ fn parse_options(line: &Line, c: &mut Circuit) {
             i += 3;
             continue;
         }
+        // Options that only affect ngspice's printed output or bookkeeping.
+        const QUIET: &[&str] = &[
+            "post",
+            "probe",
+            "nomod",
+            "nopage",
+            "acct",
+            "noacct",
+            "list",
+            "node",
+            "opts",
+            "keepopinfo",
+            "savecurrents",
+            "numdgt",
+            "norefvalue",
+            "noinit",
+            "nonode",
+            "warn",
+            "ingold",
+            "brief",
+            "ptrace",
+            "gui",
+            "nosubckt",
+            "klu",
+            "spice",
+        ];
+        if QUIET.contains(&name) {
+            i += if has_value { 3 } else { 1 };
+            continue;
+        }
         let numeric = matches!(
             name,
-            "reltol" | "abstol" | "vntol" | "chgtol" | "trtol" | "itl4" | "maxord" | "xmu"
+            "reltol"
+                | "abstol"
+                | "vntol"
+                | "chgtol"
+                | "trtol"
+                | "itl4"
+                | "maxord"
+                | "xmu"
+                | "gmin"
+                | "itl1"
+                | "itl2"
+                | "defl"
+                | "defw"
+                | "defad"
+                | "defas"
         );
         if numeric && has_value {
             let raw = t.get(i + 2).map(String::as_str).unwrap_or("");
+            let zero_ok = matches!(name, "xmu" | "defad" | "defas");
             match parse_value(raw) {
-                Some(v) if v.is_finite() && (v > 0.0 || (name == "xmu" && v == 0.0)) => {
+                Some(v) if v.is_finite() && (v > 0.0 || (zero_ok && v == 0.0)) => {
                     let o = &mut c.options;
                     match name {
                         "reltol" => o.reltol = v,
@@ -1934,6 +2658,13 @@ fn parse_options(line: &Line, c: &mut Circuit) {
                         "trtol" => o.trtol = v,
                         "itl4" => o.itl4 = (v.round() as usize).max(1),
                         "xmu" => o.xmu = v.min(0.5),
+                        "gmin" => o.gmin = v,
+                        "itl1" => o.itl1 = Some((v.round() as usize).max(1)),
+                        "itl2" => o.itl2 = (v.round() as usize).max(1),
+                        "defl" => o.defl = v,
+                        "defw" => o.defw = v,
+                        "defad" => o.defad = v,
+                        "defas" => o.defas = v,
                         _ => o.maxord = (v.round() as usize).clamp(1, 6),
                     }
                 }
@@ -2125,19 +2856,36 @@ mod tests {
     }
 
     #[test]
+    fn nodeset_and_off() {
+        let c = parse(
+            "t\nV1 a 0 1\nR1 a b 1k\nD1 b 0 dm OFF\n.model dm d\n\
+             .nodeset v(b)=0.5 v(a)=1\n.nodeset v(b)=0.6\n.op\n",
+        )
+        .unwrap();
+        let b = c.node_index["b"];
+        assert_eq!(c.nodesets.len(), 2);
+        assert!(c.nodesets.contains(&(b, parse_value("0.6").unwrap())));
+        assert!(c.devices[0].off);
+        assert!(parse("t\nR1 a 0 1\n.nodeset a=1\n").is_err());
+    }
+
+    #[test]
     fn options_set_tolerances() {
         let c = parse(
             "t\nR1 a 0 1\n.options reltol=1e-4 ABSTOL=1p vntol = 1u chgtol=1e-15\n\
-             + trtol=1 itl4=20 maxord=1 xmu=0.4 interp gmin=1e-12 method=gear\n",
+             + trtol=1 itl4=20 maxord=1 xmu=0.4 interp gmin=1e-10 method=gear\n\
+             + itl1=300 itl2=20 defl=2u defw=3u post bogus=1\n",
         )
         .unwrap();
         let o = c.options;
         assert_eq!((o.reltol, o.abstol, o.vntol), (1e-4, 1e-12, 1e-6));
         assert_eq!((o.chgtol, o.trtol), (1e-15, 1.0));
         assert_eq!((o.itl4, o.maxord, o.interp, o.xmu), (20, 1, true, 0.4));
+        assert_eq!((o.gmin, o.itl1, o.itl2), (1e-10, Some(300), 20));
+        assert_eq!((o.defl, o.defw), (2e-6, 3e-6));
         assert_eq!(c.method, Method::Gear);
         assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
-        assert!(c.warnings[0].contains("gmin"));
+        assert!(c.warnings[0].contains("bogus"));
         let c = parse("t\nR1 a 0 1\n.options method=euler maxord=9\n").unwrap();
         assert_eq!(c.method, Method::BackwardEuler);
         assert_eq!(c.options.maxord, 6);

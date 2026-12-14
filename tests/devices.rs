@@ -110,8 +110,10 @@ fn model_cards_and_instances() {
     )
     .unwrap();
     assert_eq!(c.devices.len(), 3);
-    assert_eq!(c.devices[0].nodes.len(), 3);
-    assert!(c.warnings.iter().any(|w| w.contains("substrate")));
+    // c b e, the base again (no RB) and the substrate node.
+    assert_eq!(c.devices[0].nodes.len(), 5);
+    assert_eq!(c.node_names[c.devices[0].nodes[4]], "sub");
+    assert!(!c.warnings.iter().any(|w| w.contains("substrate")));
     assert!(!c.warnings.iter().any(|w| w.contains("xti")));
     // RS = 10 / area puts the diode behind an internal node and resistor.
     assert_eq!(c.node_names[c.devices[1].nodes[0]], "d1#internal");
@@ -125,7 +127,7 @@ fn model_cards_and_instances() {
     let bad = [
         ("t\nD1 a 0 nope\n", "not defined"),
         ("t\nD1 a 0 q\n.model q NPN\n", "cannot use model"),
-        ("t\nM1 d g s b m\n.model m NMOS(LEVEL=2)\n", "level 2"),
+        ("t\nM1 d g s b m\n.model m NMOS(LEVEL=7)\n", "level 7"),
         ("t\nT1 a 0 b 0 TD=1n\n", "z0 must be given"),
         ("t\nT1 a 0 b 0 Z0=50 TD=0\n", "must be positive"),
         ("t\nT1 a 0 b 0 Z0=50 LEN=1\n", "parameter 'len'"),
@@ -209,7 +211,7 @@ fn series_resistances_and_bsim3_instances() {
     assert!(c.warnings.is_empty(), "{:?}", c.warnings);
     let q = &c.devices[0];
     let names: Vec<&str> = q.nodes.iter().map(|&n| c.node_names[n].as_str()).collect();
-    assert_eq!(names, ["q1#collcx", "q1#base", "q1#emitter", "b"]);
+    assert_eq!(names, ["q1#collcx", "q1#base", "q1#emitter", "b", "0"]);
     let m = &c.devices[1];
     let names: Vec<&str> = m.nodes.iter().map(|&n| c.node_names[n].as_str()).collect();
     assert_eq!(names, ["m1#drain", "g", "m1#source", "0"]);

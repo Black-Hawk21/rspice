@@ -250,6 +250,8 @@ impl Jfet {
         scatter(qgs + qgd, G, pairs, p, &mut e.q, &mut e.c);
         scatter(-qgd, D, pairs, p, &mut e.q, &mut e.c);
         scatter(-qgs, S, pairs, p, &mut e.q, &mut e.c);
+        e.qlte[0] = p * qgs.v * self.m;
+        e.qlte[1] = p * qgd.v * self.m;
         if self.m != 1.0 {
             for t in 0..MAX_TERMINALS {
                 e.i[t] *= self.m;
@@ -323,11 +325,11 @@ impl Jfet {
                 let vgs = super::mosfet::fetlim(vgs, o_gs, vto);
                 let vgd = super::mosfet::fetlim(vgd, o_gd, vto);
                 let moved = |a: f64, b: f64| (a - b).abs() > 1e-12 * (1.0 + a.abs());
-                let l = l1 || l2 || moved(vgs, n_gs) || moved(vgd, n_gd);
-                if !l {
+                // Only pnjlim counts against convergence (ngspice's ichk1).
+                if !(l1 || l2 || moved(vgs, n_gs) || moved(vgd, n_gd)) {
                     return (new, false);
                 }
-                (vgs, vgd, true)
+                (vgs, vgd, l1 || l2)
             }
         };
         let mut out = new;
@@ -355,7 +357,7 @@ mod tests {
     fn square_law_saturation() {
         let j = njf(&[("vto", -2.0), ("beta", 1e-3), ("lambda", 0.0)]);
         // vgs = 0, vds = 5: Id = beta (vgs - vto)^2 = 4 mA.
-        let e = j.eval(&[5.0, 0.0, 0.0, 0.0]);
+        let e = j.eval(&[5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         assert!((e.i[D] - 4e-3).abs() < 1e-9, "{}", e.i[D]);
         // gm = 2 beta (vgs - vto) = 4 mS.
         assert!((e.g[D][G] - 4e-3).abs() < 1e-8);
@@ -366,8 +368,8 @@ mod tests {
         let n = njf(&[("vto", -2.0), ("beta", 1e-3), ("lambda", 0.01)]);
         let mut pc = n.clone();
         pc.model.polarity = -1.0;
-        let a = n.eval(&[3.0, -0.5, 0.0, 0.0]);
-        let b = pc.eval(&[-3.0, 0.5, 0.0, 0.0]);
+        let a = n.eval(&[3.0, -0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let b = pc.eval(&[-3.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         for t in 0..3 {
             assert!((a.i[t] + b.i[t]).abs() < 1e-15);
         }

@@ -250,6 +250,11 @@ impl Layout {
                         m.add(r, k, T::ZERO);
                     }
                 }
+                ElementKind::Ltra { .. } => {
+                    for (r, k) in super::ltra::pattern(c, self, idx) {
+                        m.add(r, k, T::ZERO);
+                    }
+                }
                 _ => {}
             }
         }
@@ -308,8 +313,15 @@ impl Layout {
                 }
             }
         };
-        for (e, br) in c.elements.iter().zip(&self.branch) {
+        for (idx, (e, br)) in c.elements.iter().zip(&self.branch).enumerate() {
             match e.kind {
+                ElementKind::Ltra { .. } => {
+                    // The time-varying convolution weights of a step are
+                    // added by the transient.
+                    for (r, k, v) in super::ltra::fixed_entries(c, self, idx, step.is_none()) {
+                        m.add(r, k, v);
+                    }
+                }
                 ElementKind::Resistor { r } => stamp_g(&mut m, e.pos, e.neg, 1.0 / r),
                 ElementKind::Vcvs { cp, cn, gain } => {
                     let k = br.unwrap();
@@ -442,8 +454,9 @@ impl Layout {
                 ElementKind::CurrentSource { ref wave, .. } => {
                     inject(&mut b, e.neg, e.pos, wave.eval(t, ts))
                 }
-                // In a transient step the incoming (delayed) wave.
-                ElementKind::TLine { .. } => {
+                // In a transient step the incoming (delayed) wave, or the
+                // lossy line's convolution input.
+                ElementKind::TLine { .. } | ElementKind::Ltra { .. } => {
                     if step.is_some() {
                         b[br.unwrap()] = hist[idx];
                     }
@@ -569,6 +582,11 @@ pub fn stamp_ac(
     let e = &c.elements[idx];
     let jw = Complex::new(0.0, omega);
     match e.kind {
+        ElementKind::Ltra { .. } => {
+            for (r, k, (re, im)) in super::ltra::ac_entries(c, layout, idx, omega) {
+                st.entry(r, k, Complex::new(re, im));
+            }
+        }
         ElementKind::Vcvs { cp, cn, gain } => {
             let k = br.unwrap();
             st.branch(e.pos, e.neg, k);

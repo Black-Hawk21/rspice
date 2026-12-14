@@ -10,14 +10,16 @@ use crate::expr::{Expr, Funcs, Grad};
 use crate::linalg::Matrix;
 
 /// Value and partial derivatives of a behavioural expression at solution
-/// `x`: `(f, [(unknown, df/dx[unknown])])`. Inputs on ground or time have
-/// no unknown.
+/// `x`: `(f, [(unknown, df/dx[unknown])])`. Inputs on ground, time or the
+/// temperature have no unknown. `temp` is the circuit temperature in
+/// kelvin (`temper` reads it in Celsius).
 pub fn evaluate(
     expr: &Expr,
     inputs: &[BInput],
     branch: &[Option<usize>],
     x: &[f64],
     time: f64,
+    temp: f64,
 ) -> Result<(f64, Vec<(usize, f64)>), String> {
     let n = inputs.len();
     let mut unknowns = Vec::with_capacity(n);
@@ -32,6 +34,7 @@ pub fn evaluate(
                     (Some(b), x[b])
                 }
                 BInput::Time => (None, time),
+                BInput::Temper => (None, temp - crate::devices::temp::CELSIUS0),
             };
             unknowns.push(u);
             match u {
@@ -74,7 +77,7 @@ pub fn stamp_newton(
         else {
             continue;
         };
-        let (f, d) = evaluate(expr, inputs, branch, x, time)?;
+        let (f, d) = evaluate(expr, inputs, branch, x, time, c.options.temp)?;
         // f(x) ~ f0 + sum d_j (x_j - x0_j) = const + sum d_j x_j.
         let constant = f - d.iter().map(|&(u, g)| g * x[u]).sum::<f64>();
         if voltage {
@@ -117,7 +120,7 @@ pub fn ac_entries(
     else {
         return;
     };
-    let Ok((_, d)) = evaluate(expr, inputs, &layout.branch, op, 0.0) else {
+    let Ok((_, d)) = evaluate(expr, inputs, &layout.branch, op, 0.0, c.options.temp) else {
         return;
     };
     if voltage {
@@ -153,7 +156,7 @@ pub fn pattern(c: &Circuit, layout: &Layout, idx: usize) -> Vec<(usize, usize)> 
         .filter_map(|i| match *i {
             BInput::Node(n) => Layout::row(n),
             BInput::Branch(b) => layout.branch[b],
-            BInput::Time => None,
+            BInput::Time | BInput::Temper => None,
         })
         .collect();
     let rows: Vec<usize> = if voltage {

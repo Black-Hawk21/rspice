@@ -301,3 +301,45 @@ fn parser_checks_new_directives() {
     );
     assert_eq!(n.points_per_summary, Some(4));
 }
+
+/// `.sens ... ac`: each sensitivity equals the change of the `.ac`
+/// solution when that element is perturbed (central differences).
+#[test]
+fn ac_sensitivity_matches_finite_differences() {
+    use rspice::circuit::ElementKind;
+    let deck = "t\nV1 in 0 DC 0 AC 1\nR1 in a 50\nL1 a out 10u\nC1 out 0 1n\nR2 out 0 1k\n\
+                .sens v(out) ac dec 3 100k 10meg\n.ac dec 3 100k 10meg\n.end\n";
+    let c = rspice::netlist::parse(deck).unwrap();
+    let s = rspice::analysis::sens::sens_ac(&c).unwrap();
+    for name in ["r1", "r2", "c1", "l1", "v1_acmag"] {
+        let col = s.signal(name).unwrap();
+        let k = c.element_index(name.trim_end_matches("_acmag")).unwrap();
+        let shifted = |f: f64| {
+            let mut c2 = c.clone();
+            let v = match &mut c2.elements[k].kind {
+                ElementKind::Resistor { r } => r,
+                ElementKind::Capacitor { c, .. } => c,
+                ElementKind::Inductor { l, .. } => l,
+                ElementKind::VoltageSource { ac, .. } => &mut ac.as_mut().unwrap().mag,
+                _ => unreachable!(),
+            };
+            let h = *v * 1e-4;
+            *v += f * h;
+            (rspice::analysis::ac::ac(&c2).unwrap(), h)
+        };
+        let ((up, h), (down, _)) = (shifted(1.0), shifted(-1.0));
+        let (up, down) = (up.signal("v(out)").unwrap(), down.signal("v(out)").unwrap());
+        for j in 0..col.len() {
+            let fd = (up[j] - down[j]) * rspice::complex::Complex::from(0.5 / h);
+            let err = (col[j] - fd).abs() / fd.abs().max(1e-30);
+            assert!(
+                err < 1e-4,
+                "{} at point {}: {:?} vs {:?}",
+                name,
+                j,
+                col[j],
+                fd
+            );
+        }
+    }
+}

@@ -295,6 +295,17 @@ pub enum ElementKind {
         reltol: f64,
         abstol: f64,
     },
+    /// One port of a lossy transmission line `O` (two elements per line,
+    /// each with its branch current): `pos`/`neg` this port, `cp`/`cn`
+    /// the other, `partner` the other port's element.
+    Ltra {
+        cp: NodeId,
+        cn: NodeId,
+        partner: usize,
+        /// Port 1 (the element that carries the line's history).
+        first: bool,
+        line: Box<crate::analysis::ltra::LtraLine>,
+    },
 }
 
 /// A quantity a behavioural source's expression reads.
@@ -306,6 +317,8 @@ pub enum BInput {
     Branch(usize),
     /// Simulation time (0 outside `.tran`).
     Time,
+    /// Circuit temperature in Celsius (`temper`).
+    Temper,
 }
 
 impl ElementKind {
@@ -319,6 +332,7 @@ impl ElementKind {
                 | ElementKind::Ccvs { .. }
                 | ElementKind::Behavioral { voltage: true, .. }
                 | ElementKind::TLine { .. }
+                | ElementKind::Ltra { .. }
         )
     }
 }
@@ -392,6 +406,19 @@ pub struct SimOptions {
     /// kelvin.
     pub temp: f64,
     pub tnom: f64,
+    /// Junction conductance of the devices and the end point of GMIN
+    /// stepping (`.options gmin=`).
+    pub gmin: f64,
+    /// Newton iteration limit of an operating point (`ITL1`), if given, and
+    /// of each GMIN or source step (`ITL2`).
+    pub itl1: Option<usize>,
+    pub itl2: usize,
+    /// Default MOSFET (levels 1-3) channel length and width and drain and
+    /// source areas (`DEFL`, `DEFW`, `DEFAD`, `DEFAS`).
+    pub defl: f64,
+    pub defw: f64,
+    pub defad: f64,
+    pub defas: f64,
 }
 
 impl Default for SimOptions {
@@ -409,6 +436,13 @@ impl Default for SimOptions {
             solver: crate::linalg::Solver::Sparse,
             temp: crate::devices::TNOM,
             tnom: crate::devices::TNOM,
+            gmin: crate::devices::GMIN,
+            itl1: None,
+            itl2: 50,
+            defl: 100e-6,
+            defw: 100e-6,
+            defad: 0.0,
+            defas: 0.0,
         }
     }
 }
@@ -436,16 +470,29 @@ pub struct DcSweep {
 impl DcSweep {
     /// The swept values, `start, start + step, ...` up to and including
     /// `stop`. As in ngspice, a step whose sign points away from `stop` is
-    /// flipped, and `start == stop` gives a single point.
+    /// flipped, and `start == stop` gives a single point. The values
+    /// accumulate the step as ngspice's `dctrcurv.c` does (so 0 to 3 by
+    /// 0.05 reaches 1.5000000000000004, not 1.5), and the sweep ends once
+    /// past `stop` by more than 1e3 machine epsilons. A `TEMP` sweep
+    /// accumulates in kelvin.
     pub fn values(&self) -> Vec<f64> {
         let span = self.stop - self.start;
         if span == 0.0 || self.step == 0.0 {
             return vec![self.start];
         }
         let step = self.step.abs().copysign(span);
-        // Tolerance so that e.g. 0..1 by 0.1 includes 1 despite rounding.
-        let n = (span / step + 1e-9).floor() as usize + 1;
-        (0..n).map(|k| self.start + k as f64 * step).collect()
+        let offset = if self.source == "temp" {
+            crate::devices::temp::CELSIUS0
+        } else {
+            0.0
+        };
+        let mut out = Vec::new();
+        let mut v = self.start + offset;
+        while step.signum() * ((v - offset) - self.stop) <= f64::EPSILON * 1e3 {
+            out.push(v - offset);
+            v += step;
+        }
+        out
     }
 }
 
@@ -574,6 +621,33 @@ pub struct TfSpec {
     pub input: String,
 }
 
+/// `.sens OUTVAR [AC DEC|OCT|LIN N FSTART FSTOP]`: sensitivity of one
+/// output to the element values, at DC or over a frequency sweep.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SensSpec {
+    pub output: OutputVar,
+    pub ac: Option<AcSpec>,
+}
+
+/// Input of a `.pz` transfer function: a voltage or a current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PzInput {
+    Voltage,
+    Current,
+}
+
+/// `.pz IN+ IN- OUT+ OUT- VOL|CUR POL|ZER|PZ`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PzSpec {
+    pub in_pos: String,
+    pub in_neg: String,
+    pub out_pos: String,
+    pub out_neg: String,
+    pub input: PzInput,
+    pub poles: bool,
+    pub zeros: bool,
+}
+
 /// `.four FREQ OV1 [OV2 ...]`: Fourier analysis of `.tran` outputs over
 /// the last period of the fundamental `freq`.
 #[derive(Debug, Clone, PartialEq)]
@@ -602,10 +676,22 @@ pub struct Circuit {
     pub noise: Option<NoiseSpec>,
     /// `.tf` analysis, if requested.
     pub tf: Option<TfSpec>,
+    /// `.sens` analysis, if requested.
+    pub sens: Option<SensSpec>,
+    /// `.pz` analysis, if requested.
+    pub pz: Option<PzSpec>,
+    /// `.disto` analysis, if requested, and the sources' `DISTOF1` /
+    /// `DISTOF2` inputs.
+    pub disto: Option<crate::analysis::disto::DistoSpec>,
+    pub disto_sources: Vec<crate::analysis::disto::DistoSource>,
     /// `.four` lines, applied to the `.tran` result.
     pub four: Vec<FourSpec>,
+    /// `.meas` lines, applied to the `.tran`, `.dc` and `.ac` results.
+    pub meas: Vec<crate::analysis::meas::MeasSpec>,
     /// Initial node voltages from `.ic V(node)=value`.
     pub initial_conditions: Vec<(NodeId, f64)>,
+    /// Operating-point guesses from `.nodeset V(node)=value`.
+    pub nodesets: Vec<(NodeId, f64)>,
     pub method: Method,
     /// Tolerances and limits from `.options`.
     pub options: SimOptions,
@@ -613,6 +699,19 @@ pub struct Circuit {
     pub warnings: Vec<String>,
     /// Resistors whose value depends on temperature.
     pub resistor_temps: Vec<ResistorTemp>,
+    /// `R`, `C` and `L` values given by expressions of `temper`.
+    pub temper_values: Vec<TemperValue>,
+}
+
+/// An `R`, `C` or `L` whose value is an expression of `temper` (Celsius),
+/// re-evaluated whenever the circuit temperature changes, as ngspice does.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemperValue {
+    /// Index into [`Circuit::elements`].
+    pub element: usize,
+    pub expr: crate::expr::Expr,
+    /// Multiplier applied to the expression (`M=`, `SCALE=`).
+    pub factor: f64,
 }
 
 /// Temperature dependence of one resistor (`TC1=`, `TC2=`, `TCE=`,
@@ -628,6 +727,8 @@ pub struct ResistorTemp {
     pub tc1: f64,
     pub tc2: f64,
     pub tce: Option<f64>,
+    /// Power law `(T / TNOM)^x` instead (VBIC's resistors).
+    pub xpow: Option<f64>,
     /// Instance `TEMP=` (Celsius) and `DTEMP=`.
     pub temp: Option<f64>,
     pub dtemp: f64,
@@ -643,10 +744,12 @@ impl ResistorTemp {
 
     /// Resistance at circuit temperature `temp` and nominal `tnom` (K).
     pub fn at(&self, temp: f64, tnom: f64) -> f64 {
-        let dt = self.temperature(temp) - self.tnom.unwrap_or(tnom);
-        let factor = match self.tce {
-            Some(tce) => 1.01f64.powf(tce * dt),
-            None => (self.tc2 * dt + self.tc1) * dt + 1.0,
+        let t0 = self.tnom.unwrap_or(tnom);
+        let dt = self.temperature(temp) - t0;
+        let factor = match (self.xpow, self.tce) {
+            (Some(x), _) => (self.temperature(temp) / t0).powf(x),
+            (None, Some(tce)) => 1.01f64.powf(tce * dt),
+            (None, None) => (self.tc2 * dt + self.tc1) * dt + 1.0,
         };
         self.r * factor
     }
@@ -668,12 +771,19 @@ impl Default for Circuit {
             op: false,
             noise: None,
             tf: None,
+            sens: None,
+            pz: None,
+            disto: None,
+            disto_sources: Vec::new(),
             four: Vec::new(),
+            meas: Vec::new(),
             initial_conditions: Vec::new(),
+            nodesets: Vec::new(),
             method: Method::Trapezoidal,
             options: SimOptions::default(),
             warnings: Vec::new(),
             resistor_temps: Vec::new(),
+            temper_values: Vec::new(),
         }
     }
 }
@@ -686,6 +796,31 @@ impl Circuit {
         let tnom = self.options.tnom;
         for d in &mut self.devices {
             d.set_temperature(temp, tnom)?;
+        }
+        for tv in &self.temper_values {
+            let v = crate::netlist::eval_temper(&tv.expr, temp)? * tv.factor;
+            let name = &self.elements[tv.element].name;
+            if v == 0.0
+                && !matches!(
+                    self.elements[tv.element].kind,
+                    ElementKind::Capacitor { .. }
+                )
+            {
+                return Err(format!("'{}' is zero at {} K", name, temp));
+            }
+            if let Some(rt) = self
+                .resistor_temps
+                .iter_mut()
+                .find(|rt| rt.element == tv.element)
+            {
+                rt.r = v;
+            }
+            match &mut self.elements[tv.element].kind {
+                ElementKind::Resistor { r } => *r = v,
+                ElementKind::Capacitor { c, .. } => *c = v,
+                ElementKind::Inductor { l, .. } => *l = v,
+                _ => {}
+            }
         }
         for rt in &self.resistor_temps {
             let r = rt.at(temp, tnom);

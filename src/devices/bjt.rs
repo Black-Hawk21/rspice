@@ -1,6 +1,9 @@
-//! Bipolar junction transistor, Gummel-Poon model as in SPICE3 (without
-//! excess phase and the substrate junction):
-//! `Qname collector base emitter [substrate] model [area]`.
+//! Bipolar junction transistor, Gummel-Poon model as in ngspice 42 (with
+//! the substrate junction; without excess phase):
+//! `Qname collector base emitter [substrate] model [area] [areab=] [areac=]`.
+//! The substrate junction sits between the substrate (ground when not
+//! given) and the internal collector (`SUBS=1`, vertical, the NPN default)
+//! or the internal base (`SUBS=-1`, lateral, the PNP default).
 //!
 //! The collector and emitter resistances RC and RE are linear resistors to
 //! internal nodes, added by the netlist parser. The base resistance depends
@@ -60,6 +63,15 @@ pub struct BjtModel {
     pub xtf: f64,
     pub vtf: f64,
     pub itf: f64,
+    /// Substrate junction: saturation current ISS, emission coefficient
+    /// NS, capacitance CJS, potential VJS, grading MJS and geometry SUBS
+    /// (+1 vertical, -1 lateral).
+    pub iss: f64,
+    pub ns: f64,
+    pub cjs: f64,
+    pub vjs: f64,
+    pub mjs: f64,
+    pub subs: f64,
     /// Temperature dependence: band gap, IS and beta exponents, the
     /// temperature the card was measured at (K; the circuit's TNOM if not
     /// given), and RC / RE coefficients (applied to the series resistors).
@@ -119,8 +131,17 @@ impl BjtModel {
                 ("xtf", 0.0),
                 ("vtf", 0.0),
                 ("itf", 0.0),
-                ("cjs", 0.0),
+                ("cjs", f64::NAN),
                 ("ccs", 0.0),
+                ("csub", f64::NAN),
+                ("iss", 0.0),
+                ("ns", 1.0),
+                ("vjs", f64::NAN),
+                ("pjs", f64::NAN),
+                ("ps", 0.75),
+                ("mjs", f64::NAN),
+                ("ms", 0.0),
+                ("subs", 0.0),
                 ("ptf", 0.0),
                 ("eg", 1.11),
                 ("xti", 3.0),
@@ -131,14 +152,10 @@ impl BjtModel {
                 ("tre1", 0.0),
                 ("tre2", 0.0),
             ],
-            &[TEMPERATURE_AND_NOISE, &["vjs", "mjs", "pjs", "subs"]].concat(),
+            TEMPERATURE_AND_NOISE,
             warnings,
         );
-        for (k, what) in [
-            ("cjs", "substrate capacitance CJS"),
-            ("ccs", "substrate capacitance CCS"),
-            ("ptf", "excess phase PTF"),
-        ] {
+        for (k, what) in [("ptf", "excess phase PTF")] {
             if p[k] != 0.0 {
                 warnings.push(format!(
                     "model '{}': {} is not modelled yet and was ignored",
@@ -195,6 +212,23 @@ impl BjtModel {
             tnom: Some(p["tnom"])
                 .filter(|t| !t.is_nan())
                 .map(|t| t + temp::CELSIUS0),
+            iss: p["iss"],
+            ns: p["ns"],
+            cjs: [p["cjs"], p["csub"]]
+                .into_iter()
+                .find(|v| !v.is_nan())
+                .unwrap_or(p["ccs"]),
+            vjs: [p["vjs"], p["pjs"]]
+                .into_iter()
+                .find(|v| !v.is_nan())
+                .unwrap_or(p["ps"]),
+            mjs: if p["mjs"].is_nan() { p["ms"] } else { p["mjs"] },
+            subs: match p["subs"] {
+                s if s == 1.0 || s == -1.0 => s,
+                // ngspice: vertical for NPN, lateral for PNP.
+                _ if card.kind == ModelType::Pnp => -1.0,
+                _ => 1.0,
+            },
             trc1: p["trc1"],
             trc2: p["trc2"],
             tre1: p["tre1"],
@@ -209,17 +243,26 @@ impl BjtModel {
 pub struct Bjt {
     pub model: BjtModel,
     pub area: f64,
+    /// Base and collector area factors (`AREAB=`, `AREAC=`; default AREA).
+    pub areab: f64,
+    pub areac: f64,
     /// Device temperature (K) and its thermal voltage.
     pub temp: f64,
     pub vt: f64,
+    /// Junction GMIN (`.options gmin=`), across the base-emitter and
+    /// base-collector junctions as part of ngspice's non-ideal base
+    /// currents, and across the substrate junction.
+    pub gmin: f64,
 }
 
-/// Terminal order: internal collector, base and emitter, then the external
-/// base when the model has a base resistance.
+/// Terminal order: internal collector, base and emitter, the external base
+/// (the same node as the base without a base resistance) and the
+/// substrate.
 const C: usize = 0;
 const B: usize = 1;
 const E: usize = 2;
 const BX: usize = 3;
+const SUB: usize = 4;
 
 impl Bjt {
     /// A BJT at 27 C with its card measured at 27 C (unless TNOM says
@@ -234,8 +277,11 @@ impl Bjt {
         Bjt {
             model,
             area,
+            areab: area,
+            areac: area,
             temp: temp::REFTEMP,
             vt: temp::vt(temp::REFTEMP),
+            gmin: GMIN,
         }
     }
 
@@ -259,11 +305,16 @@ impl Bjt {
         let mjc = nom.mjc.min(0.999);
         (m.vje, m.cje) = temp::junction(nom.vje, nom.cje, mje, t, tnom);
         (m.vjc, m.cjc) = temp::junction(nom.vjc, nom.cjc, mjc, t, tnom);
+        (m.vjs, m.cjs) = temp::junction(nom.vjs, nom.cjs, nom.mjs.min(0.999), t, tnom);
+        m.iss = nom.iss * factlog.exp();
         Bjt {
             model: m,
             area: self.area,
+            areab: self.areab,
+            areac: self.areac,
             temp: t,
             vt,
+            gmin: self.gmin,
         }
     }
 
@@ -276,18 +327,21 @@ impl Bjt {
         let vbe = Dual::<2>::var(0, vbe);
         let vbc = Dual::<2>::var(1, vbc);
         let is = m.is * a;
-        let cbe = is * ((vbe / (m.nf * self.vt)).exp() - 1.0) + GMIN * vbe;
-        let cbc = is * ((vbc / (m.nr * self.vt)).exp() - 1.0) + GMIN * vbc;
+        let cbe = is * ((vbe / (m.nf * self.vt)).exp() - 1.0);
+        // ngspice 42 scales the B-C saturation current by AREA and then
+        // again by AREAB (vertical) or AREAC (lateral).
+        let cbc = is * self.bc_area() * ((vbc / (m.nr * self.vt)).exp() - 1.0);
+        // As in ngspice, GMIN sits on the non-ideal base currents.
         let cben = if m.ise > 0.0 {
             m.ise * a * ((vbe / (m.ne * self.vt)).exp() - 1.0)
         } else {
             Dual::cst(0.0)
-        };
+        } + self.gmin * vbe;
         let cbcn = if m.isc > 0.0 {
-            m.isc * a * ((vbc / (m.nc * self.vt)).exp() - 1.0)
+            m.isc * self.bc_area() * ((vbc / (m.nc * self.vt)).exp() - 1.0)
         } else {
             Dual::cst(0.0)
-        };
+        } + self.gmin * vbc;
         let q1 = 1.0 / (1.0 - vbc / m.vaf - vbe / m.var);
         let q2 = cbe / (m.ikf * a) + cbc / (m.ikr * a);
         let qb = if q2.v == 0.0 && q2.d == [0.0; 2] {
@@ -329,8 +383,58 @@ impl Bjt {
         } else {
             1.0
         };
-        let qbc = m.tr * cbc + depletion_charge(vbc, xcjc * m.cjc * a, m.vjc, m.mjc, m.fc);
+        let qbc =
+            m.tr * cbc + depletion_charge(vbc, xcjc * m.cjc * self.bc_area(), m.vjc, m.mjc, m.fc);
         [ic, ib, qbe, qbc, qb]
+    }
+
+    /// Area factor of the base-collector junction: AREAB for a vertical
+    /// device, AREAC for a lateral one.
+    fn bc_area(&self) -> f64 {
+        if self.model.subs > 0.0 {
+            self.areab
+        } else {
+            self.areac
+        }
+    }
+
+    /// The terminal the substrate junction connects to (internal collector
+    /// or base) and its area factor.
+    fn substrate_side(&self) -> (usize, f64) {
+        if self.model.subs > 0.0 {
+            (C, self.areac)
+        } else {
+            (B, self.areab)
+        }
+    }
+
+    /// Substrate diode current and charge as functions of
+    /// `vsub = type * subs * (v(substrate) - v(con))` (`bjtload.c`).
+    fn substrate(&self, vsub: Dual<1>) -> (Dual<1>, Dual<1>) {
+        let m = &self.model;
+        let (_, area) = self.substrate_side();
+        let vts = self.vt * m.ns;
+        let isub = m.iss * self.area;
+        let mut i = self.gmin * vsub;
+        if isub > 0.0 {
+            i = i + if vsub.v <= -3.0 * vts {
+                let arg = 3.0 * vts / (vsub * std::f64::consts::E);
+                -isub * (1.0 + arg * arg * arg)
+            } else {
+                isub * ((vsub / vts).exp() - 1.0)
+            };
+        }
+        let czsub = m.cjs * area;
+        let (ps, xms) = (m.vjs, m.mjs);
+        let q = if czsub == 0.0 {
+            Dual::cst(0.0)
+        } else if vsub.v < 0.0 {
+            let arg = 1.0 - vsub / ps;
+            ps * czsub * (1.0 - arg * arg.powf(-xms)) / (1.0 - xms)
+        } else {
+            vsub * czsub * (1.0 + xms * vsub / (2.0 * ps))
+        };
+        (i, q)
     }
 
     /// Whether the device has the external base terminal [`BX`].
@@ -369,6 +473,22 @@ impl Bjt {
         scatter(qbe + qbc, B, pairs, p, &mut e.q, &mut e.c);
         scatter(-qbe, E, pairs, p, &mut e.q, &mut e.c);
         scatter(-qbc, C, pairs, p, &mut e.q, &mut e.c);
+        e.qlte[0] = p * qbe.v;
+        e.qlte[1] = p * qbc.v;
+        // Substrate junction, from the substrate to the collector or base.
+        let (con, _) = self.substrate_side();
+        let ts = p * self.model.subs;
+        let vsub = Dual::<1>::var(0, ts * (v[SUB] - v[con]));
+        let (isub, qsub) = self.substrate(vsub);
+        for (t, s) in [(SUB, 1.0), (con, -1.0)] {
+            e.i[t] += s * ts * isub.v;
+            e.g[t][SUB] += s * isub.d[0];
+            e.g[t][con] -= s * isub.d[0];
+            e.q[t] += s * ts * qsub.v;
+            e.c[t][SUB] += s * qsub.d[0];
+            e.c[t][con] -= s * qsub.d[0];
+        }
+        e.qlte[2] = ts * qsub.v;
         if self.has_base_resistance() {
             let m = &self.model;
             // The base resistance is linearised at the present bias without
@@ -424,6 +544,9 @@ impl Bjt {
         out
     }
 
+    /// ngspice's junction limiting (`bjtload.c`): `pnjlim` on VBE and VBC
+    /// with the thermal voltage and `vcrit` of the saturation current, and
+    /// on the substrate junction.
     pub fn limit(
         &self,
         new: [f64; MAX_TERMINALS],
@@ -431,31 +554,33 @@ impl Bjt {
     ) -> ([f64; MAX_TERMINALS], bool) {
         let m = &self.model;
         let p = m.polarity;
-        let is = m.is * self.area;
+        let vt = self.vt;
+        let vcrit_be = vcrit(vt, m.is * self.area);
+        let (con, _) = self.substrate_side();
+        let ts = p * m.subs;
+        let vsub_of = |v: &[f64; MAX_TERMINALS]| ts * (v[SUB] - v[con]);
         let vbe_n = p * (new[B] - new[E]);
         let vbc_n = p * (new[B] - new[C]);
-        let (vbe, vbc, limited) = match old {
-            None if vbe_n == 0.0 && vbc_n == 0.0 => (vcrit(m.nf * self.vt, is), 0.0, true),
-            None => (vbe_n, vbc_n, false),
+        let vsub_n = vsub_of(&new);
+        let (vbe, vbc, vsub, limited) = match old {
+            None if vbe_n == 0.0 && vbc_n == 0.0 => (vcrit_be, 0.0, 0.0, true),
+            None => (vbe_n, vbc_n, vsub_n, false),
             Some(o) => {
-                let (vbe, l1) = pnjlim(
-                    vbe_n,
-                    p * (o[B] - o[E]),
-                    m.nf * self.vt,
-                    vcrit(m.nf * self.vt, is),
-                );
-                let (vbc, l2) = pnjlim(
-                    vbc_n,
-                    p * (o[B] - o[C]),
-                    m.nr * self.vt,
-                    vcrit(m.nr * self.vt, is),
-                );
-                (vbe, vbc, l1 || l2)
+                let (vbe, l1) = pnjlim(vbe_n, p * (o[B] - o[E]), vt, vcrit_be);
+                let (vbc, l2) = pnjlim(vbc_n, p * (o[B] - o[C]), vt, vcrit_be);
+                let sub_crit = if m.iss > 0.0 {
+                    vcrit(vt, m.iss * self.area)
+                } else {
+                    50.0
+                };
+                let (vsub, l3) = pnjlim(vsub_n, vsub_of(&o), vt, sub_crit);
+                (vbe, vbc, vsub, l1 || l2 || l3)
             }
         };
         let mut out = new;
         out[B] = new[E] + p * vbe;
         out[C] = out[B] - p * vbc;
+        out[SUB] = out[con] + ts * vsub;
         (out, limited)
     }
 }
@@ -476,13 +601,13 @@ mod tests {
     #[test]
     fn forward_active_ebers_moll() {
         let q = npn(&[("is", 1e-15), ("bf", 50.0)]);
-        let v = [5.0, 0.7, 0.0, 0.0];
+        let v = [5.0, 0.7, 0.0, 0.7, 0.0, 0.0, 0.0, 0.0];
         let e = q.eval(&v);
         let vt = crate::devices::VT;
         let ic = 1e-15 * ((0.7 / vt).exp() - 1.0);
         assert!((e.i[C] - ic).abs() < 1e-6 * ic);
         assert!((e.i[B] - ic / 50.0).abs() < 1e-6 * ic);
-        assert!((e.i[0] + e.i[1] + e.i[2]).abs() < 1e-15);
+        assert!(e.i.iter().sum::<f64>().abs() < 1e-15);
         // gm = Ic / VT
         assert!((e.g[C][B] - ic / vt).abs() < 1e-4 * ic / vt);
     }
@@ -492,7 +617,7 @@ mod tests {
         let n = npn(&[("vaf", 50.0), ("cje", 1e-12), ("tf", 1e-10)]);
         let mut p = n.clone();
         p.model.polarity = -1.0;
-        let vn = [3.0, 0.65, 0.0, 0.0];
+        let vn = [3.0, 0.65, 0.0, 0.65, 0.0, 0.0, 0.0, 0.0];
         let vp = vn.map(|x| -x);
         let (en, ep) = (n.eval(&vn), p.eval(&vp));
         for t in 0..3 {

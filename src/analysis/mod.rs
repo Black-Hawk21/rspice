@@ -2,10 +2,15 @@
 
 pub mod ac;
 pub mod dc;
+pub mod disto;
 pub mod four;
+pub mod ltra;
+pub mod meas;
 pub mod mna;
 pub mod newton;
 pub mod noise;
+pub mod pz;
+pub mod sens;
 pub mod tf;
 mod tline;
 pub mod tran;
@@ -43,7 +48,7 @@ impl fmt::Display for SimError {
         match self {
             SimError::NoAnalysis => write!(
                 f,
-                "no supported analysis (.op, .dc, .ac, .tran, .noise, .tf) found in netlist"
+                "no supported analysis (.op, .dc, .ac, .tran, .noise, .tf, .sens, .pz, .disto) found in netlist"
             ),
             SimError::Singular { unknown, time } => write!(
                 f,
@@ -217,11 +222,28 @@ pub enum AnalysisKind {
     Four,
     /// `.four` total harmonic distortion (one row).
     FourThd,
+    /// `.meas` results of `.tran`, `.dc` and `.ac` (one row each).
+    MeasTran,
+    MeasDc,
+    MeasAc,
+    /// `.sens` at DC (one row) and over frequency (complex, like `.ac`).
+    Sens,
+    SensAc,
+    /// `.pz` poles and zeros (one row, real and imaginary parts).
+    Pz,
+    /// `.disto`: second and third harmonic (complex, like `.ac`), or the
+    /// intermodulation products at f1 + f2, f1 - f2 and 2 f1 - f2.
+    Disto2,
+    Disto3,
+    DistoSum,
+    DistoDiff,
+    Disto2F1MinusF2,
 }
 
 impl AnalysisKind {
     /// Short lowercase name: `op`, `dc`, `ac`, `tran`, `tf`, `noise`,
-    /// `noise-total`, `four` or `four-thd`.
+    /// `noise-total`, `four`, `four-thd`, `meas-tran`, `meas-dc`, `meas-ac`,
+    /// `sens`, `sens-ac` or `pz`.
     pub fn name(self) -> &'static str {
         match self {
             AnalysisKind::Op => "op",
@@ -233,6 +255,17 @@ impl AnalysisKind {
             AnalysisKind::NoiseTotal => "noise-total",
             AnalysisKind::Four => "four",
             AnalysisKind::FourThd => "four-thd",
+            AnalysisKind::MeasTran => "meas-tran",
+            AnalysisKind::MeasDc => "meas-dc",
+            AnalysisKind::MeasAc => "meas-ac",
+            AnalysisKind::Sens => "sens",
+            AnalysisKind::SensAc => "sens-ac",
+            AnalysisKind::Pz => "pz",
+            AnalysisKind::Disto2 => "disto-2f1",
+            AnalysisKind::Disto3 => "disto-3f1",
+            AnalysisKind::DistoSum => "disto-f1+f2",
+            AnalysisKind::DistoDiff => "disto-f1-f2",
+            AnalysisKind::Disto2F1MinusF2 => "disto-2f1-f2",
         }
     }
 }
@@ -262,6 +295,7 @@ pub fn run(c: &Circuit) -> Result<Waveforms, SimError> {
 /// Run every analysis requested in the deck, in the order `.op`, `.dc`,
 /// `.tf`, `.ac`, `.noise` (spectra, then totals), `.tran`, `.four`
 /// (harmonics, then THD), writing `.ac` results as magnitude and phase.
+/// The `.meas` results of `.dc`, `.ac` and `.tran` follow each of them.
 pub fn run_all(c: &Circuit) -> Result<Vec<(AnalysisKind, Waveforms)>, SimError> {
     run_all_with(c, AcFormat::MagPhase)
 }
@@ -271,18 +305,80 @@ pub fn run_all_with(
     c: &Circuit,
     ac_format: AcFormat,
 ) -> Result<Vec<(AnalysisKind, Waveforms)>, SimError> {
+    run_all_meas(c, ac_format).map(|(out, _)| out)
+}
+
+/// [`run_all_with`], also returning every `.meas` result (with the reason
+/// for each failure).
+#[allow(clippy::type_complexity)]
+pub fn run_all_meas(
+    c: &Circuit,
+    ac_format: AcFormat,
+) -> Result<(Vec<(AnalysisKind, Waveforms)>, Vec<meas::MeasResult>), SimError> {
+    use meas::{MeasAnalysis, MeasData};
     let mut out = Vec::new();
+    let mut all_meas = Vec::new();
+    let mut measure = |an: MeasAnalysis,
+                       kind: AnalysisKind,
+                       data: MeasData,
+                       out: &mut Vec<(AnalysisKind, Waveforms)>| {
+        if c.meas.iter().any(|m| m.analysis == an) {
+            let r = meas::run(&c.meas, an, &data);
+            out.push((kind, meas::to_waveforms(&r)));
+            all_meas.extend(r);
+        }
+    };
     if c.op {
         out.push((AnalysisKind::Op, dc::op(c)?));
     }
     if c.dc.is_some() {
-        out.push((AnalysisKind::Dc, dc::dc_sweep(c)?));
+        let w = dc::dc_sweep(c)?;
+        out.push((AnalysisKind::Dc, w.clone()));
+        measure(
+            MeasAnalysis::Dc,
+            AnalysisKind::MeasDc,
+            MeasData::Real(&w),
+            &mut out,
+        );
     }
     if c.tf.is_some() {
         out.push((AnalysisKind::Tf, tf::tf(c)?));
     }
+    if c.pz.is_some() {
+        out.push((AnalysisKind::Pz, pz::pz(c)?.to_waveforms()));
+    }
+    if let Some(s) = &c.sens {
+        if s.ac.is_some() {
+            out.push((
+                AnalysisKind::SensAc,
+                sens::sens_ac(c)?.to_waveforms(ac_format),
+            ));
+        } else {
+            out.push((AnalysisKind::Sens, sens::sens_dc(c)?));
+        }
+    }
+    if c.disto.is_some() {
+        match disto::disto(c)? {
+            disto::DistoResult::Harmonics { second, third } => {
+                out.push((AnalysisKind::Disto2, second.to_waveforms(ac_format)));
+                out.push((AnalysisKind::Disto3, third.to_waveforms(ac_format)));
+            }
+            disto::DistoResult::Intermod { sum, diff, third } => {
+                out.push((AnalysisKind::DistoSum, sum.to_waveforms(ac_format)));
+                out.push((AnalysisKind::DistoDiff, diff.to_waveforms(ac_format)));
+                out.push((AnalysisKind::Disto2F1MinusF2, third.to_waveforms(ac_format)));
+            }
+        }
+    }
     if c.ac.is_some() {
-        out.push((AnalysisKind::Ac, ac::ac(c)?.to_waveforms(ac_format)));
+        let a = ac::ac(c)?;
+        out.push((AnalysisKind::Ac, a.to_waveforms(ac_format)));
+        measure(
+            MeasAnalysis::Ac,
+            AnalysisKind::MeasAc,
+            MeasData::Ac(&a),
+            &mut out,
+        );
     }
     if c.noise.is_some() {
         let n = noise::noise(c)?;
@@ -296,14 +392,20 @@ pub fn run_all_with(
         } else {
             Some(four::fourier(&w, &c.four)?)
         };
-        out.push((AnalysisKind::Tran, w));
+        out.push((AnalysisKind::Tran, w.clone()));
         if let Some(f) = four {
             out.push((AnalysisKind::Four, four::to_waveforms(&f)));
             out.push((AnalysisKind::FourThd, four::thd_table(&f)));
         }
+        measure(
+            MeasAnalysis::Tran,
+            AnalysisKind::MeasTran,
+            MeasData::Real(&w),
+            &mut out,
+        );
     }
     if out.is_empty() {
         return Err(SimError::NoAnalysis);
     }
-    Ok(out)
+    Ok((out, all_meas))
 }

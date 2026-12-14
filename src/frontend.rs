@@ -580,6 +580,48 @@ impl Scope<'_> {
         }
     }
 
+    /// [`Scope::substitute`], but an expression that reads names other
+    /// than parameters is kept in braces, with the parameters it reads
+    /// replaced by their values.
+    fn substitute_known(&self, text: &str) -> Result<String, String> {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(start) = rest.find('{') {
+            out.push_str(&rest[..start]);
+            let mut depth = 0;
+            let mut end = None;
+            for (k, c) in rest[start..].char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(start + k);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let end = end.ok_or("unbalanced '{'")?;
+            let inner = &rest[start + 1..end];
+            match self.eval(inner) {
+                Ok(v) => out.push_str(&fmt_num(v)),
+                Err(_) => {
+                    let e = Expr::parse(inner)?;
+                    let e = e.map(&mut |n| match n {
+                        Expr::Var(v) => self.params.get(v).map(|x| Expr::Num(*x)),
+                        _ => None,
+                    });
+                    out.push_str(&format!("{{{}}}", e));
+                }
+            }
+            rest = &rest[end + 1..];
+        }
+        out.push_str(rest);
+        Ok(out)
+    }
+
     /// Replace each `{expr}` in free text by its value.
     fn substitute(&self, text: &str) -> Result<String, String> {
         let mut out = String::with_capacity(text.len());
@@ -839,6 +881,16 @@ impl Expander {
             let res = match kw.as_str() {
                 ".param" | ".func" | ".endl" => Ok(()),
                 ".model" => self.model_line(l, &scope),
+                ".meas" | ".measure" if scope.path.is_empty() => {
+                    // Expressions may read earlier measurements, known
+                    // only after the simulation: keep those in braces.
+                    scope.substitute_known(&l.text).map(|text| {
+                        self.out.push(SrcLine {
+                            number: l.number,
+                            text,
+                        })
+                    })
+                }
                 k if k.starts_with('.') => {
                     if scope.path.is_empty() {
                         scope.substitute(&l.text).map(|text| {

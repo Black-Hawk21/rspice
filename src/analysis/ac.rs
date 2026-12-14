@@ -58,7 +58,7 @@ pub(super) fn small_signal_op(c: &Circuit, what: &str) -> Result<(Layout, Vec<f6
 
 /// Output signals, `v(node)` for every node then `i(name)` for every
 /// branch current, with their unknown indices.
-fn signals(c: &Circuit, layout: &Layout) -> (Vec<String>, Vec<usize>) {
+pub(super) fn signals(c: &Circuit, layout: &Layout) -> (Vec<String>, Vec<usize>) {
     let mut names = Vec::new();
     let mut cols = Vec::new();
     for n in (1..c.num_nodes()).filter(|&n| !c.is_internal(n)) {

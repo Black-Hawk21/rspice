@@ -1,7 +1,9 @@
-//! MOSFET levels 1 (Shichman-Hodges) and 3 (semi-empirical short
-//! channel), with Meyer gate capacitances:
+//! MOSFET levels 1 (Shichman-Hodges), 2 (Grove-Frohman, analytical), 3
+//! (semi-empirical short channel), 6 (Sah's n-th power law) and 9 (level 3
+//! as ngspice 42 has it), with Meyer gate capacitances:
 //! `Mname drain gate source bulk model [L=] [W=] [AD=] [AS=] [PD=] [PS=]
-//! [NRD=] [NRS=] [M=]`. Ports of ngspice's `mos1*.c` and `mos3*.c`
+//! [NRD=] [NRS=] [M=]`. Ports of ngspice's `mos1*.c`, `mos2*.c`, `mos3*.c`
+//! and `mos6*.c` (`mos9*.c` differs from `mos3*.c` only in messages)
 //! (Berkeley SPICE3 / ngspice, BSD licence; Thomas L. Quarles and others).
 //! RD / RS (or RSH times NRD / NRS) are series resistors added by the
 //! parser.
@@ -19,7 +21,8 @@ const EPS_SI: f64 = 11.7 * 8.854_214_871e-12;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MosModel {
-    /// 1 (Shichman-Hodges) or 3 (semi-empirical).
+    /// 1 (Shichman-Hodges), 2 (Grove-Frohman), 3 or 9 (semi-empirical),
+    /// or 6 (n-th power).
     pub level: u8,
     /// +1 for NMOS, -1 for PMOS.
     pub polarity: f64,
@@ -74,6 +77,21 @@ pub struct MosModel {
     pub xl: f64,
     pub xw: f64,
     pub delvt0: f64,
+    /// Level 2: critical field UCRIT (V/cm) and its exponent UEXP for
+    /// mobility degradation, and the channel charge coefficient NEFF.
+    pub ucrit: f64,
+    pub uexp: f64,
+    pub neff: f64,
+    /// Level 6: saturation voltage `KV (vgs - von)^NV`, saturation
+    /// current `KC W/L (vgs - von)^NC`, body effect GAMMA1 (linear part),
+    /// static feedback SIGMA and LAMBDA1 (LAMBDA is LAMBDA0).
+    pub kv: f64,
+    pub nv: f64,
+    pub kc: f64,
+    pub nc: f64,
+    pub gamma1: f64,
+    pub sigma: f64,
+    pub lambda1: f64,
     /// Series resistances (handled by the parser): RD, RS, RSH.
     pub rd: f64,
     pub rs: f64,
@@ -86,12 +104,17 @@ pub struct MosModel {
 }
 
 impl MosModel {
+    /// Level 3, or level 9 (the same model in ngspice 42).
+    pub fn level3(&self) -> bool {
+        matches!(self.level, 3 | 9)
+    }
+
     /// The card with the parameters ngspice derives from the process
     /// (NSUB, TOX, NSS, TPG, DELTA) filled in, for a card measured at
     /// `tnom` (`mos1temp.c` / `mos3temp.c`).
-    fn with_process(&self, tnom: f64) -> MosModel {
+    pub(crate) fn with_process(&self, tnom: f64) -> MosModel {
         let mut m = self.clone();
-        if m.cox > 0.0 && m.level == 3 {
+        if m.cox > 0.0 && m.level3() {
             m.narrow = m.delta * 0.5 * std::f64::consts::PI * EPS_SI / m.cox;
         }
         let Some(nsub) = m.nsub.filter(|_| m.cox > 0.0) else {
@@ -99,7 +122,7 @@ impl MosModel {
         };
         let vtnom = temp::vt(tnom);
         let egfet1 = temp::egfet(tnom);
-        let ni = if m.level == 3 {
+        let ni = if m.level3() {
             let nifact = (tnom / 300.0)
                 * (tnom / 300.0).sqrt()
                 * (0.5 * egfet1 * (1.0 / 300.0 - 1.0 / tnom) / temp::KOVERQ).exp();
@@ -129,7 +152,8 @@ impl MosModel {
             let vfb = wkfngs - m.nss * 1e4 * crate::devices::CHARGE / m.cox;
             m.vto = vfb + ty * (m.gamma * m.phi.sqrt() + m.phi);
         }
-        if m.level == 3 {
+        if m.level3() || m.level == 2 {
+            // Level 2 calls sqrt(alpha) XD.
             m.alpha = (EPS_SI + EPS_SI) / (crate::devices::CHARGE * nsub * 1e6);
             m.cdlw = m.alpha.sqrt();
         }
@@ -146,6 +170,16 @@ impl MosModel {
             card,
             &[
                 ("level", 1.0),
+                ("kv", 2.0),
+                ("nv", 0.5),
+                ("kc", f64::NAN),
+                ("nc", 1.0),
+                ("nvth", 0.5),
+                ("ps", 0.0),
+                ("gamma1", 0.0),
+                ("sigma", 0.0),
+                ("lambda0", f64::NAN),
+                ("lambda1", 0.0),
                 ("theta", 0.0),
                 ("eta", 0.0),
                 ("kappa", 0.2),
@@ -157,6 +191,10 @@ impl MosModel {
                 ("xl", 0.0),
                 ("xw", 0.0),
                 ("delvto", 0.0),
+                ("ucrit", 1e4),
+                ("uexp", 0.0),
+                ("utra", 0.0),
+                ("neff", 1.0),
                 ("delvt0", f64::NAN),
                 ("nsub", f64::NAN),
                 ("nss", 0.0),
@@ -180,10 +218,10 @@ impl MosModel {
                 ("is", 1e-14),
                 ("js", 0.0),
                 ("pb", 0.8),
-                ("cj", 0.0),
+                ("cj", f64::NAN),
                 ("mj", 0.5),
                 ("cjsw", 0.0),
-                ("mjsw", if level == 3 { 0.33 } else { 0.5 }),
+                ("mjsw", if level == 1 || level == 6 { 0.5 } else { 0.33 }),
                 ("fc", 0.5),
                 ("rd", 0.0),
                 ("rs", 0.0),
@@ -196,11 +234,22 @@ impl MosModel {
         );
         let some = |v: f64| Some(v).filter(|v| !v.is_nan());
         let given = |k: &str| card.params.iter().any(|(n, _)| n == k);
-        // Level 3 always has an oxide (TOX defaults to 100 nm).
-        let tox = some(p["tox"]).or((level == 3).then_some(1e-7));
+        // Levels 2, 3 and 9 always have an oxide (TOX defaults to 100 nm);
+        // level 6 has none unless TOX is given.
+        let tox = some(p["tox"]).or((level >= 2 && level != 6).then_some(1e-7));
+        // Level 2 derives a CJ from NSUB when none is given, but ngspice
+        // then uses no bottom junction capacitance at all (`mos2temp.c`
+        // only takes CJ * AD when CJ was given), so neither does this.
+        let cj = some(p["cj"]).unwrap_or(0.0);
         let cox = tox.map_or(0.0, |tox| EPS_OX / tox);
         let uo = some(p["u0"]).unwrap_or(p["uo"]);
         let kp = some(p["kp"]).unwrap_or(if cox > 0.0 { uo * 1e-4 * cox } else { 2e-5 });
+        // Level 6 (`mos6temp.c`): KC from the oxide is half of KP's.
+        let kc = some(p["kc"]).unwrap_or(if cox > 0.0 {
+            0.5 * uo * 1e-4 * cox
+        } else {
+            5e-5
+        });
         MosModel {
             level,
             u0: uo,
@@ -224,6 +273,16 @@ impl MosModel {
             xl: p["xl"],
             xw: p["xw"],
             delvt0: some(p["delvt0"]).unwrap_or(p["delvto"]),
+            ucrit: p["ucrit"],
+            uexp: p["uexp"],
+            neff: p["neff"],
+            kv: p["kv"],
+            nv: p["nv"],
+            kc,
+            nc: p["nc"],
+            gamma1: p["gamma1"],
+            sigma: p["sigma"],
+            lambda1: p["lambda1"],
             rd: p["rd"],
             rs: p["rs"],
             rsh: p["rsh"],
@@ -239,7 +298,11 @@ impl MosModel {
             kp,
             gamma: p["gamma"],
             phi: p["phi"],
-            lambda: p["lambda"],
+            lambda: if level == 6 {
+                some(p["lambda0"]).unwrap_or(p["lambda"])
+            } else {
+                p["lambda"]
+            },
             cox,
             ld: p["ld"],
             cgso: p["cgso"],
@@ -250,7 +313,7 @@ impl MosModel {
             is: p["is"],
             js: p["js"],
             pb: p["pb"],
-            cj: p["cj"],
+            cj,
             mj: p["mj"],
             cjsw: p["cjsw"],
             mjsw: p["mjsw"],
@@ -310,30 +373,36 @@ fn bulk_diode<const N: usize>(v: Dual<N>, is: f64, vt: f64) -> Dual<N> {
 }
 
 /// Meyer gate capacitances (gs, gd, gb) for the device in its current
-/// orientation, from ngspice's `DEVqmeyer` (which returns half values).
+/// orientation, from ngspice 42's `DEVqmeyer` (which returns half values):
+/// VDSAT is at least 25 mV, and between -PHI/2 and threshold the gate-source
+/// capacitance is split with the drain as in the linear region.
 fn meyer(vgs: f64, vds: f64, von: f64, vdsat: f64, phi: f64, cox: f64) -> (f64, f64, f64) {
+    const MAGIC_VDS: f64 = 0.025;
     let vgst = vgs - von;
+    let vdsat = vdsat.max(MAGIC_VDS);
+    let split = |cgs: f64| {
+        if vds >= vdsat {
+            (cgs, 0.0)
+        } else {
+            let vddif = 2.0 * vdsat - vds;
+            let vddif1 = vdsat - vds;
+            let vddif2 = vddif * vddif;
+            (
+                cgs * (1.0 - vddif1 * vddif1 / vddif2),
+                cgs * (1.0 - vdsat * vdsat / vddif2),
+            )
+        }
+    };
     let (gs, gd, gb) = if vgst <= -phi {
         (0.0, 0.0, cox / 2.0)
     } else if vgst <= -phi / 2.0 {
         (0.0, 0.0, -vgst * cox / (2.0 * phi))
     } else if vgst <= 0.0 {
-        (
-            vgst * cox / (1.5 * phi) + cox / 3.0,
-            0.0,
-            -vgst * cox / (2.0 * phi),
-        )
-    } else if vdsat <= vds {
-        (cox / 3.0, 0.0, 0.0)
+        let (gs, gd) = split(vgst * cox / (1.5 * phi) + cox / 3.0);
+        (gs, gd, -vgst * cox / (2.0 * phi))
     } else {
-        let vddif = 2.0 * vdsat - vds;
-        let vddif1 = vdsat - vds;
-        let vddif2 = vddif * vddif;
-        (
-            cox * (1.0 - vddif1 * vddif1 / vddif2) / 3.0,
-            cox * (1.0 - vdsat * vdsat / vddif2) / 3.0,
-            0.0,
-        )
+        let (gs, gd) = split(cox / 3.0);
+        (gs, gd, 0.0)
     };
     (2.0 * gs, 2.0 * gd, 2.0 * gb)
 }
@@ -375,11 +444,12 @@ impl Mosfet {
         let vtnom = temp::vt(tnom);
         let ratio = t / tnom;
         m.kp = nom.kp / (ratio * ratio.sqrt());
+        m.kc = nom.kc / (ratio * ratio.sqrt());
         let u0t = nom.u0 / (ratio * ratio.sqrt());
         m.phi = temp::potential(nom.phi, t, tnom);
         let (eg, eg1) = (temp::egfet(t), temp::egfet(tnom));
         let ty = nom.polarity;
-        let delvt0 = if nom.level == 3 { nom.delvt0 } else { 0.0 };
+        let delvt0 = if nom.level3() { nom.delvt0 } else { 0.0 };
         let tvbi = delvt0 + nom.vto - ty * (nom.gamma * nom.phi.sqrt())
             + 0.5 * (eg1 - eg)
             + ty * 0.5 * (m.phi - nom.phi);
@@ -406,7 +476,7 @@ impl Mosfet {
 
     fn leff(&self) -> f64 {
         let m = &self.model;
-        if m.level == 3 {
+        if m.level3() {
             self.l - 2.0 * m.ld + m.xl
         } else {
             self.l - 2.0 * m.ld
@@ -415,7 +485,7 @@ impl Mosfet {
 
     fn weff(&self) -> f64 {
         let m = &self.model;
-        if m.level == 3 {
+        if m.level3() {
             self.w - 2.0 * m.wd + m.xw
         } else {
             self.w
@@ -424,7 +494,9 @@ impl Mosfet {
 
     /// Effective width and length are positive.
     pub fn geometry_ok(&self) -> bool {
-        self.leff() > 0.0 && self.weff() > 0.0
+        // ngspice's level 9 wants at least 1 um.
+        let min = if self.model.level == 9 { 1e-6 } else { 0.0 };
+        self.leff() > min && self.weff() > min
     }
 
     fn vto_internal(&self) -> f64 {
@@ -450,11 +522,44 @@ impl Mosfet {
     /// for `vds >= 0`, with the turn-on voltage and saturation voltage
     /// that the Meyer capacitances use. Variables: (vgs, vds, vbs).
     pub fn drain(&self, vgs: Dual<3>, vds: Dual<3>, vbs: Dual<3>) -> (Dual<3>, f64, f64) {
-        if self.model.level == 3 {
+        if self.model.level3() {
             return self.drain3(vgs, vds, vbs);
+        }
+        if self.model.level == 6 {
+            return self.drain6(vgs, vds, vbs);
+        }
+        if self.model.level == 2 {
+            let (cd, gm, gds, gmbs, von, vdsat) = self.mos2load(vgs.v, vds.v, vbs.v);
+            let mut out = Dual::cst(cd);
+            for k in 0..3 {
+                out.d[k] = gm * vgs.d[k] + gds * vds.d[k] + gmbs * vbs.d[k];
+            }
+            return (out, von, vdsat);
         }
         let von = self.von(vbs).v;
         (self.ids(vgs, vds, vbs), von, (vgs.v - von).max(0.0))
+    }
+
+    /// Level 6 (n-th power law) drain current, from ngspice's `mos6load.c`,
+    /// whose derivatives are exact.
+    fn drain6(&self, vgs: Dual<3>, vds: Dual<3>, vbs: Dual<3>) -> (Dual<3>, f64, f64) {
+        let m = &self.model;
+        let von = self.vbi + m.gamma * sarg(vbs, m.phi) - m.gamma1 * vbs - m.sigma * vds;
+        let vgon = vgs - von;
+        if vgon.v <= 0.0 {
+            return (Dual::cst(0.0), von.v, 0.0);
+        }
+        let betac = m.kc * self.m * self.w / self.leff();
+        let lv = vgon.ln();
+        let vdsat = m.kv * (lv * m.nv).exp();
+        let idsat = betac * (lv * m.nc).exp();
+        let lambda = m.lambda - m.lambda1 * vbs;
+        let mut cd = idsat * (1.0 + lambda * vds);
+        if vdsat.v > vds.v {
+            let vdst = vds / vdsat;
+            cd = cd * (2.0 - vdst) * vdst;
+        }
+        (cd, von.v, vdsat.v)
     }
 
     /// Level 3 drain current, ported from ngspice's `mos3load.c`.
@@ -713,6 +818,389 @@ impl Mosfet {
         (cdrain, gm, gds, gmbs, von, vdsat)
     }
 
+    /// `(cdrain, gm, gds, gmbs, von, vdsat)` of level 2 for `vds >= 0` in
+    /// the internal frame, line for line from ngspice's `mos2load.c`
+    /// (`moseq2`), with its hand-written derivatives. As there, the
+    /// mobility is the card's U0, not adjusted for temperature, and the
+    /// punch-through limit uses the temperature-adjusted PB.
+    #[allow(clippy::many_single_char_names)]
+    fn mos2load(&self, vgs: f64, vds: f64, vbs: f64) -> (f64, f64, f64, f64, f64, f64) {
+        const SIG1: [f64; 4] = [1.0, -1.0, 1.0, -1.0];
+        const SIG2: [f64; 4] = [1.0, 1.0, -1.0, -1.0];
+        let m = &self.model;
+        let (lvgs, lvds, lvbs) = (vgs, vds, vbs);
+        let tphi = m.phi;
+        let vt = self.vt;
+        let leff = self.l - 2.0 * m.ld;
+        let nsub = m.nsub.filter(|_| m.cox > 0.0).unwrap_or(0.0);
+        let xd = m.cdlw;
+        let oxide_cap = m.cox * leff * self.m * self.w;
+        let beta = m.kp * self.w * self.m / leff;
+        let nfs_on = m.nfs != 0.0 && oxide_cap != 0.0;
+        let phi_min_vbs = tphi - lvbs;
+        let mut xlamda = m.lambda;
+
+        let (sarg1, dsrgdb, d2sdb2) = if lvbs <= 0.0 {
+            let sarg1 = phi_min_vbs.sqrt();
+            let dsrgdb = -0.5 / sarg1;
+            (sarg1, dsrgdb, 0.5 * dsrgdb / phi_min_vbs)
+        } else {
+            let sphi = tphi.sqrt();
+            let sphi3 = tphi * sphi;
+            let sarg1 = sphi / (1.0 + 0.5 * lvbs / tphi);
+            let tmp = sarg1 / sphi3;
+            let dsrgdb = -0.5 * sarg1 * tmp;
+            (sarg1, dsrgdb, -dsrgdb * tmp)
+        };
+        let (mut barg, dbrgdb, d2bdb2) = if lvbs - lvds <= 0.0 {
+            let barg = (phi_min_vbs + lvds).sqrt();
+            let dbrgdb = -0.5 / barg;
+            (barg, dbrgdb, 0.5 * dbrgdb / (phi_min_vbs + lvds))
+        } else {
+            let sphi = tphi.sqrt();
+            let sphi3 = tphi * sphi;
+            let barg = sphi / (1.0 + 0.5 * (lvbs - lvds) / tphi);
+            let tmp = barg / sphi3;
+            let dbrgdb = -0.5 * barg * tmp;
+            (barg, dbrgdb, -dbrgdb * tmp)
+        };
+        // Threshold voltage, with the narrow-channel effect.
+        let factor = 0.125 * m.delta * 2.0 * std::f64::consts::PI * EPS_SI / oxide_cap * leff;
+        let eta = 1.0 + factor;
+        let vbin = self.vbi + factor * phi_min_vbs;
+        let (gamasd, dgddvb, dgdvds, dgddb2);
+        if m.gamma > 0.0 || nsub > 0.0 {
+            let xwd = xd * barg;
+            let xws = xd * sarg1;
+            // Short-channel effect with vds != 0.
+            let (mut argss, mut argsd) = (0.0, 0.0);
+            let (mut dbargs, mut dbargd) = (0.0, 0.0);
+            let mut dgdvds_ = 0.0;
+            let mut dgddb2_ = 0.0;
+            let (mut args, mut argd, mut argxs, mut argxd) = (0.0, 0.0, 0.0, 0.0);
+            if m.xj > 0.0 {
+                let tmp = 2.0 / m.xj;
+                argxs = 1.0 + xws * tmp;
+                argxd = 1.0 + xwd * tmp;
+                args = argxs.sqrt();
+                argd = argxd.sqrt();
+                let tmp = 0.5 * m.xj / leff;
+                argss = tmp * (args - 1.0);
+                argsd = tmp * (argd - 1.0);
+            }
+            gamasd = m.gamma * (1.0 - argss - argsd);
+            let dbxwd = xd * dbrgdb;
+            let dbxws = xd * dsrgdb;
+            if m.xj > 0.0 {
+                let tmp = 0.5 / leff;
+                dbargs = tmp * dbxws / args;
+                dbargd = tmp * dbxwd / argd;
+                let dasdb2 = -xd * (d2sdb2 + dsrgdb * dsrgdb * xd / (m.xj * argxs)) / (leff * args);
+                let daddb2 = -xd * (d2bdb2 + dbrgdb * dbrgdb * xd / (m.xj * argxd)) / (leff * argd);
+                dgddb2_ = -0.5 * m.gamma * (dasdb2 + daddb2);
+            }
+            dgddvb = -m.gamma * (dbargs + dbargd);
+            if m.xj > 0.0 {
+                let ddxwd = -dbxwd;
+                dgdvds_ = -m.gamma * 0.5 * ddxwd / (leff * argd);
+            }
+            dgdvds = dgdvds_;
+            dgddb2 = dgddb2_;
+        } else {
+            gamasd = m.gamma;
+            dgddvb = 0.0;
+            dgdvds = 0.0;
+            dgddb2 = 0.0;
+        }
+        let mut von = vbin + gamasd * sarg1;
+        let vth = von;
+        let mut vdsat = 0.0;
+        let (mut xn, mut argg) = (0.0, 0.0);
+        let vgst;
+        if nfs_on {
+            let cfs = crate::devices::CHARGE * m.nfs * 1e4;
+            let cdonco = -(gamasd * dsrgdb + dgddvb * sarg1) + factor;
+            xn = 1.0 + cfs / oxide_cap * self.m * self.w * leff + cdonco;
+            let tmp = vt * xn;
+            von += tmp;
+            argg = 1.0 / tmp;
+            vgst = lvgs - von;
+        } else {
+            vgst = lvgs - von;
+            if lvgs <= vbin {
+                // Cutoff.
+                return (0.0, 0.0, 0.0, 0.0, von, vdsat);
+            }
+        }
+        let sarg3 = sarg1 * sarg1 * sarg1;
+        let sbiarg = m.pb.sqrt();
+        let mut gammad = gamasd;
+        let mut dgdvbs = dgddvb;
+        let mut body = barg * barg * barg - sarg3;
+        let mut gdbdv = 2.0 * gammad * (barg * barg * dbrgdb - sarg1 * sarg1 * dsrgdb);
+        let mut dodvbs = -factor + dgdvbs * sarg1 + gammad * dsrgdb;
+        let (mut dxndvb, mut dxndvd, mut dodvds) = (0.0, 0.0, 0.0);
+        if nfs_on {
+            dxndvb = 2.0 * dgdvbs * dsrgdb + gammad * d2sdb2 + dgddb2 * sarg1;
+            dodvbs += vt * dxndvb;
+            dxndvd = dgdvds * dsrgdb;
+            dodvds = dgdvds * sarg1 + vt * dxndvd;
+        }
+        // Effective mobility and its derivatives.
+        let crit = m.ucrit * 100.0 * EPS_SI / m.cox;
+        let (ufact, ueff, dudvgs, dudvds, dudvbs) = if oxide_cap > 0.0 && vgst > crit {
+            let ufact = (m.uexp * (crit / vgst).ln()).exp();
+            (
+                ufact,
+                m.u0 * 1e-4 * ufact,
+                -ufact * m.uexp / vgst,
+                0.0,
+                m.uexp * ufact * dodvbs / vgst,
+            )
+        } else {
+            (1.0, m.u0 * 1e-4, 0.0, 0.0, 0.0)
+        };
+        // Saturation voltage (Grove-Frohman).
+        let mut vgsx = lvgs;
+        gammad = gamasd / eta;
+        dgdvbs = dgddvb;
+        if nfs_on {
+            vgsx = lvgs.max(von);
+        }
+        let (mut dsdvgs, mut dsdvbs);
+        if gammad > 0.0 {
+            let gammd2 = gammad * gammad;
+            let argv = (vgsx - vbin) / eta + phi_min_vbs;
+            if argv <= 0.0 {
+                vdsat = 0.0;
+                dsdvgs = 0.0;
+                dsdvbs = 0.0;
+            } else {
+                let arg1 = (1.0 + 4.0 * argv / gammd2).sqrt();
+                vdsat = ((vgsx - vbin) / eta + gammd2 * (1.0 - arg1) / 2.0).max(0.0);
+                dsdvgs = (1.0 - 1.0 / arg1) / eta;
+                dsdvbs = (gammad * (1.0 - arg1) + 2.0 * argv / (gammad * arg1)) / eta * dgdvbs
+                    + 1.0 / arg1
+                    + factor * dsdvgs;
+            }
+        } else {
+            vdsat = ((vgsx - vbin) / eta).max(0.0);
+            dsdvgs = 1.0;
+            dsdvbs = 0.0;
+        }
+        if m.vmax > 0.0 {
+            // Baum's theory of scattering velocity saturation.
+            let v1 = (vgsx - vbin) / eta + phi_min_vbs;
+            let v2 = phi_min_vbs;
+            let xv = m.vmax * leff / ueff;
+            let a1 = gammad / 0.75;
+            let b1 = -2.0 * (v1 + xv);
+            let c1 = -2.0 * gammad * xv;
+            let d1 = 2.0 * v1 * (v2 + xv) - v2 * v2 - 4.0 / 3.0 * gammad * sarg3;
+            let a = -b1;
+            let b = a1 * c1 - 4.0 * d1;
+            let c = -d1 * (a1 * a1 - 4.0 * b1) - c1 * c1;
+            let r = -a * a / 3.0 + b;
+            let s = 2.0 * a * a * a / 27.0 - a * b / 3.0 + c;
+            let r3 = r * r * r;
+            let s2 = s * s;
+            let p = s2 / 4.0 + r3 / 27.0;
+            let p0 = p.abs();
+            let p2 = p0.sqrt();
+            let y3 = if p < 0.0 {
+                let ro = ((s2 / 4.0 + p0).sqrt().ln() / 3.0).exp();
+                let fi = (-2.0 * p2 / s).atan();
+                2.0 * ro * (fi / 3.0).cos() - a / 3.0
+            } else {
+                let p3 = ((-s / 2.0 + p2).abs().ln() / 3.0).exp();
+                let p4 = ((-s / 2.0 - p2).abs().ln() / 3.0).exp();
+                p3 + p4 - a / 3.0
+            };
+            let a3 = (a1 * a1 / 4.0 - b1 + y3).sqrt();
+            let b3 = (y3 * y3 / 4.0 - d1).sqrt();
+            let mut x4 = Vec::with_capacity(8);
+            for i in 0..4 {
+                let a4 = a1 / 2.0 + SIG1[i] * a3;
+                let b4 = y3 / 2.0 + SIG2[i] * b3;
+                let delta4 = a4 * a4 / 4.0 - b4;
+                if delta4 < 0.0 {
+                    continue;
+                }
+                let tmp = delta4.sqrt();
+                x4.push(-a4 / 2.0 + tmp);
+                x4.push(-a4 / 2.0 - tmp);
+            }
+            let mut jknt = 0;
+            let mut xvalid = 0.0;
+            for &x in &x4 {
+                if x <= 0.0 {
+                    continue;
+                }
+                let poly = x * x * x * x + a1 * x * x * x + b1 * x * x + c1 * x + d1;
+                if poly.abs() > 1e-6 {
+                    continue;
+                }
+                jknt += 1;
+                if jknt <= 1 {
+                    xvalid = x;
+                }
+                if x > xvalid {
+                    continue;
+                }
+                xvalid = x;
+            }
+            if jknt > 0 {
+                vdsat = xvalid * xvalid - phi_min_vbs;
+            }
+        }
+        // Effective channel length and its derivatives.
+        let (mut bsarg, mut bodys, mut gdbdvs) = (0.0, 0.0, 0.0);
+        let (mut dldvgs, mut dldvds, mut dldvbs) = (0.0, 0.0, 0.0);
+        if lvds != 0.0 {
+            gammad = gamasd;
+            let dbsrdb;
+            if lvbs - vdsat <= 0.0 {
+                bsarg = (vdsat + phi_min_vbs).sqrt();
+                dbsrdb = -0.5 / bsarg;
+            } else {
+                let sphi = tphi.sqrt();
+                let sphi3 = tphi * sphi;
+                bsarg = sphi / (1.0 + 0.5 * (lvbs - vdsat) / tphi);
+                dbsrdb = -0.5 * bsarg * bsarg / sphi3;
+            }
+            bodys = bsarg * bsarg * bsarg - sarg3;
+            gdbdvs = 2.0 * gammad * (bsarg * bsarg * dbsrdb - sarg1 * sarg1 * dsrgdb);
+            let mut dldsat = None;
+            if m.vmax <= 0.0 {
+                if nsub != 0.0 && xlamda <= 0.0 {
+                    let argv = (lvds - vdsat) / 4.0;
+                    let sargv = (1.0 + argv * argv).sqrt();
+                    let arg1 = (argv + sargv).sqrt();
+                    let xlfact = xd / (leff * lvds);
+                    xlamda = xlfact * arg1;
+                    dldsat = Some(lvds * xlamda / (8.0 * sargv));
+                }
+            } else {
+                let argv = (vgsx - vbin) / eta - vdsat;
+                let xdv = xd / m.neff.sqrt();
+                let xlv = m.vmax * xdv / (2.0 * ueff);
+                let vqchan = argv - gammad * bsarg;
+                let dqdsat = -1.0 + gammad * dbsrdb;
+                let vl = m.vmax * leff;
+                let dfunds = vl * dqdsat - ueff * vqchan;
+                let dfundg = (vl - ueff * vdsat) / eta;
+                let dfundb = -vl * (1.0 + dqdsat - factor / eta)
+                    + ueff * (gdbdvs - dgdvbs * bodys / 1.5) / eta;
+                dsdvgs = -dfundg / dfunds;
+                dsdvbs = -dfundb / dfunds;
+                if nsub != 0.0 && xlamda <= 0.0 {
+                    let argv = (lvds - vdsat).max(0.0);
+                    let xls = (xlv * xlv + argv).sqrt();
+                    let xlfact = xdv / (leff * lvds);
+                    xlamda = xlfact * (xls - xlv);
+                    dldsat = Some(xdv / (2.0 * xls) / leff);
+                }
+            }
+            if let Some(dldsat) = dldsat {
+                dldvgs = dldsat * dsdvgs;
+                dldvds = -xlamda + dldsat;
+                dldvbs = dldsat * dsdvbs;
+            }
+        }
+        // Limit channel shortening at punch-through.
+        let mut xwb = xd * sbiarg;
+        let xld = leff - xwb;
+        let mut clfact = 1.0 - xlamda * lvds;
+        dldvds = -xlamda - dldvds;
+        let mut xleff = leff * clfact;
+        let deltal = xlamda * lvds * leff;
+        if nsub == 0.0 {
+            xwb = 0.25e-6;
+        }
+        if xleff < xwb {
+            xleff = xwb / (1.0 + (deltal - xld) / xwb);
+            clfact = xleff / leff;
+            let dfact = xleff * xleff / (xwb * xwb);
+            dldvgs *= dfact;
+            dldvds *= dfact;
+            dldvbs *= dfact;
+        }
+        // Effective beta.
+        let beta1 = beta * ufact / clfact;
+        gammad = gamasd;
+        dgdvbs = dgddvb;
+        if lvds <= 1e-10 {
+            let gds = if lvgs <= von {
+                if !nfs_on {
+                    0.0
+                } else {
+                    beta1 * (von - vbin - gammad * sarg1) * (argg * (lvgs - von)).exp()
+                }
+            } else {
+                beta1 * (lvgs - vbin - gammad * sarg1)
+            };
+            return (0.0, 0.0, gds, 0.0, von, vdsat);
+        }
+        let on = if nfs_on { lvgs > von } else { lvgs > vbin };
+        if !on {
+            // Subthreshold region (only reached with NFS).
+            if vdsat <= 0.0 {
+                // ngspice keeps stale values when lvgs > vth here.
+                let _ = vth;
+                return (0.0, 0.0, 0.0, 0.0, von, vdsat);
+            }
+            let vdson = vdsat.min(lvds);
+            if lvds > vdsat {
+                barg = bsarg;
+                body = bodys;
+                gdbdv = gdbdvs;
+            }
+            let cdson = beta1 * ((von - vbin - eta * vdson * 0.5) * vdson - gammad * body / 1.5);
+            let didvds = beta1 * (von - vbin - eta * vdson - gammad * barg);
+            let mut gdson = -cdson * dldvds / clfact - beta1 * dgdvds * body / 1.5;
+            if lvds < vdsat {
+                gdson += didvds;
+            }
+            let mut gbson = -cdson * dldvbs / clfact
+                + beta1 * (dodvbs * vdson + factor * vdson - dgdvbs * body / 1.5 - gdbdv);
+            if lvds > vdsat {
+                gbson += didvds * dsdvbs;
+            }
+            let expg = (argg * (lvgs - von)).exp();
+            let cdrain = cdson * expg;
+            let gmw = cdrain * argg;
+            let mut gm = gmw;
+            if lvds > vdsat {
+                gm = gmw + didvds * dsdvgs * expg;
+            }
+            let tmp = gmw * (lvgs - von) / xn;
+            let gds = gdson * expg - gm * dodvds - tmp * dxndvd;
+            let gmbs = gbson * expg - gm * dodvbs - tmp * dxndvb;
+            return (cdrain, gm, gds, gmbs, von, vdsat);
+        }
+        if lvds <= vdsat {
+            // Linear region.
+            let cdrain = beta1 * ((lvgs - vbin - eta * lvds / 2.0) * lvds - gammad * body / 1.5);
+            let gm = cdrain * (dudvgs / ufact - dldvgs / clfact) + beta1 * lvds;
+            let gds = cdrain * (dudvds / ufact - dldvds / clfact)
+                + beta1 * (lvgs - vbin - eta * lvds - gammad * barg - dgdvds * body / 1.5);
+            let gmbs = cdrain * (dudvbs / ufact - dldvbs / clfact)
+                - beta1 * (gdbdv + dgdvbs * body / 1.5 - factor * lvds);
+            (cdrain, gm, gds, gmbs, von, vdsat)
+        } else {
+            // Saturation region.
+            let cdrain = beta1 * ((lvgs - vbin - eta * vdsat / 2.0) * vdsat - gammad * bodys / 1.5);
+            let gm = cdrain * (dudvgs / ufact - dldvgs / clfact)
+                + beta1 * vdsat
+                + beta1 * (lvgs - vbin - eta * vdsat - gammad * bsarg) * dsdvgs;
+            let gds = -cdrain * dldvds / clfact - beta1 * dgdvds * bodys / 1.5;
+            let gmbs = cdrain * (dudvbs / ufact - dldvbs / clfact)
+                - beta1 * (gdbdvs + dgdvbs * bodys / 1.5 - factor * vdsat)
+                + beta1 * (lvgs - vbin - eta * vdsat - gammad * bsarg) * dsdvbs;
+            (cdrain, gm, gds, gmbs, von, vdsat)
+        }
+    }
+
     /// Level 1 drain current in the internal (NMOS) frame, from drain to
     /// source, for `vds >= 0`. Variables: (vgs, vds, vbs).
     pub fn ids(&self, vgs: Dual<3>, vds: Dual<3>, vbs: Dual<3>) -> Dual<3> {
@@ -772,11 +1260,15 @@ impl Mosfet {
         scatter(-qbs, S, pairs, p, &mut e.q, &mut e.c);
         // Overlap capacitances are linear: charge C * v on each pair.
         let (leff, weff) = (self.leff(), self.weff());
-        for (cap, a, b) in [
+        for (k, (cap, a, b)) in [
             (mult * m.cgso * weff, G, S),
             (mult * m.cgdo * weff, G, D),
             (mult * m.cgbo * leff, G, BK),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            e.qlte[k] = cap * (v[a] - v[b]);
             if cap != 0.0 {
                 let q = cap * (v[a] - v[b]);
                 e.q[a] += q;
@@ -806,7 +1298,9 @@ impl Mosfet {
     /// for level 1, `(W - 2 WD) (L - 2 LD)` for level 3.
     fn flicker_area(&self) -> f64 {
         let m = &self.model;
-        if m.level == 3 {
+        if m.level == 9 {
+            (self.w - 2.0 * m.wd) * self.m * (self.l - 2.0 * m.ld)
+        } else if m.level == 3 {
             (self.w - 2.0 * m.wd) * (self.l - 2.0 * m.ld)
         } else {
             self.w * self.m * (self.l - 2.0 * m.ld)
@@ -819,6 +1313,10 @@ impl Mosfet {
     /// is not given).
     pub fn noise(&self, v: &[f64; MAX_TERMINALS]) -> Vec<NoiseSource> {
         let m = &self.model;
+        // ngspice's level 6 has no noise model.
+        if m.level == 6 {
+            return Vec::new();
+        }
         let p = m.polarity;
         let vgs = Dual::<3>::var(0, p * (v[G] - v[S]));
         let vds = Dual::<3>::var(1, p * (v[D] - v[S]));
@@ -867,7 +1365,7 @@ impl Mosfet {
             }
             Some(o) => {
                 let (gs_o, ds_o, bs_o) = internal(o);
-                let von = if m.level == 3 {
+                let von = if m.level >= 2 {
                     let c = Dual::<3>::cst;
                     if ds_o >= 0.0 {
                         self.drain(c(gs_o), c(ds_o), c(bs_o)).1
@@ -901,8 +1399,11 @@ impl Mosfet {
                 };
                 let (n_gs, n_ds, n_bs) = internal(new);
                 let moved = |a: f64, b: f64| (a - b).abs() > 1e-12 * (1.0 + a.abs());
-                limited = l || moved(vgs, n_gs) || moved(vds, n_ds) || moved(vbs, n_bs);
-                if !limited {
+                // As in ngspice, only the junction limit (pnjlim) counts
+                // against convergence; fetlim and limvds just move the
+                // linearisation point.
+                limited = l;
+                if !(l || moved(vgs, n_gs) || moved(vds, n_ds) || moved(vbs, n_bs)) {
                     return (new, false);
                 }
             }
@@ -997,17 +1498,17 @@ mod tests {
     fn square_law() {
         let m = nmos(&[("vto", 1.0), ("kp", 100e-6), ("lambda", 0.02)]);
         // Saturation: vgs = 2, vds = 3.
-        let e = m.eval(&[3.0, 2.0, 0.0, 0.0]);
+        let e = m.eval(&[3.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         let beta = 100e-6 * 10.0;
         let id = 0.5 * beta * 1.0 * (1.0 + 0.02 * 3.0);
         assert!((e.i[D] - id).abs() < 1e-11, "{} {}", e.i[D], id);
         assert!((e.g[D][G] - beta * (1.0 + 0.06)).abs() < 1e-12);
         // Linear: vds = 0.5.
-        let e = m.eval(&[0.5, 2.0, 0.0, 0.0]);
+        let e = m.eval(&[0.5, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         let id = beta * 0.5 * (1.0 - 0.25) * (1.0 + 0.01);
         assert!((e.i[D] - id).abs() < 1e-11);
         // Reversed drain and source: same current, opposite direction.
-        let r = m.eval(&[0.0, 2.0, 0.5, 0.0]);
+        let r = m.eval(&[0.0, 2.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0]);
         assert!((r.i[S] - id).abs() < 1e-11, "{} {}", r.i[S], id);
         // Kirchhoff.
         assert!(r.i.iter().sum::<f64>().abs() < 1e-18);
@@ -1026,7 +1527,7 @@ mod tests {
         let mut p = n.clone();
         p.model.polarity = -1.0;
         p.model.vto = -0.7;
-        let vn = [1.5, 2.0, 0.2, -0.5];
+        let vn = [1.5, 2.0, 0.2, -0.5, 0.0, 0.0, 0.0, 0.0];
         let vp = vn.map(|x| -x);
         let (en, ep) = (n.eval(&vn), p.eval(&vp));
         for t in 0..4 {

@@ -185,6 +185,13 @@ struct StateMap {
     elem: Vec<Option<usize>>,
     dev: Vec<usize>,
     len: usize,
+    /// Number of element states (the first ones).
+    n_elem: usize,
+    /// Where each device's truncation-error charges start in the LTE
+    /// state list, which is the element states followed by every
+    /// device's [`Device::lte_slots`](crate::devices::Device::lte_slots).
+    lte_dev: Vec<usize>,
+    lte_len: usize,
 }
 
 impl StateMap {
@@ -201,6 +208,7 @@ impl StateMap {
                 _ => None,
             })
             .collect();
+        let n_elem = len;
         let dev = c
             .devices
             .iter()
@@ -209,7 +217,51 @@ impl StateMap {
                 len - d.terminals()
             })
             .collect();
-        StateMap { elem, dev, len }
+        let mut lte_len = n_elem;
+        let lte_dev = c
+            .devices
+            .iter()
+            .map(|d| {
+                lte_len += d.lte_slots().len();
+                lte_len - d.lte_slots().len()
+            })
+            .collect();
+        StateMap {
+            elem,
+            dev,
+            len,
+            n_elem,
+            lte_dev,
+            lte_len,
+        }
+    }
+
+    /// The states whose truncation error sets the step, as ngspice checks
+    /// them: every capacitor and inductor, and each device's own charges
+    /// (per junction or capacitance, not per terminal). `states` are the
+    /// integration states at the same point, `dev` the device state and
+    /// `lte_ih` the history terms of the LTE states (`None` at t = 0, where
+    /// the device currents are zero).
+    fn lte_states(
+        &self,
+        c: &Circuit,
+        states: &[State],
+        dev: &[ChargeHistory],
+        step: Option<(Step, &[f64])>,
+    ) -> Vec<State> {
+        let mut out = vec![State::default(); self.lte_len];
+        out[..self.n_elem].copy_from_slice(&states[..self.n_elem]);
+        for ((d, h), &base) in c.devices.iter().zip(dev).zip(&self.lte_dev) {
+            for k in 0..d.lte_slots().len() {
+                let q = h.qlte[k];
+                let i = match step {
+                    Some((st, ih)) => st.ag[0] * q + ih[base + k],
+                    None => 0.0,
+                };
+                out[base + k] = State { q, i };
+            }
+        }
+        out
     }
 
     /// States at the start of the transient.
@@ -561,6 +613,8 @@ fn march(
     // Transmission lines add breakpoints as their waves bend.
     let mut bps = run.bps.clone();
     let mut lines = tline::start(c, layout, &x, run.uic);
+    // Lossy lines keep every accepted point for their convolutions.
+    let mut ltra = super::ltra::Lines::start(c, layout, &x, run.uic);
     let (formula, max_order) = match c.method {
         Method::Trapezoidal => (Formula::Trapezoidal, opt.maxord.clamp(1, 2)),
         Method::Gear => (Formula::Gear, opt.maxord.clamp(1, MAX_ORDER)),
@@ -576,13 +630,16 @@ fn march(
     // Accepted history of every integrated quantity (padded with copies of
     // the initial point, as ngspice does).
     let map = StateMap::new(c);
-    let mut past: Vec<Past> = map
-        .initial(c, hist, &dev_hist)
+    let initial = map.initial(c, hist, &dev_hist);
+    let to_past = |s: &State| Past {
+        q: [s.q; MAX_ORDER + 1],
+        last_i: s.i,
+    };
+    let mut past: Vec<Past> = initial.iter().map(to_past).collect();
+    let mut lte_past: Vec<Past> = map
+        .lte_states(c, &initial, &dev_hist, None)
         .iter()
-        .map(|s| Past {
-            q: [s.q; MAX_ORDER + 1],
-            last_i: s.i,
-        })
+        .map(to_past)
         .collect();
     // deltas[0] is the step being tried, deltas[1..] the accepted ones.
     let mut deltas = [max_step; MAX_ORDER + 1];
@@ -624,21 +681,45 @@ fn march(
         let key = step.ag[0].to_bits();
         let mut terms = map.element_terms(&ih);
         tline::inputs(&lines, t_new, &mut terms);
+        let ltra_entries = if ltra.is_empty() {
+            None
+        } else {
+            let st = ltra.step(c, layout, t_new);
+            for &(i, v) in &st.inputs {
+                terms[i] = v;
+            }
+            Some(st.entries)
+        };
+        let with_ltra = |m: &Matrix| {
+            let mut m = m.clone();
+            for &(r, k, v) in ltra_entries.iter().flatten() {
+                m.add(r, k, v);
+            }
+            m
+        };
         let b = layout.rhs(c, t_src, ts, Some(step), &terms);
 
         let x_new = if nonlinear {
             if matrices.len() > 32 {
                 matrices.clear();
             }
-            let m = matrices
+            let base = matrices
                 .entry(key)
                 .or_insert_with(|| layout.matrix(c, Some(step)));
+            let owned;
+            let m: &Matrix = if ltra_entries.is_some() {
+                owned = with_ltra(base);
+                &owned
+            } else {
+                base
+            };
             let integ = Integration::Tran {
                 step,
                 hist: &dev_hist,
                 ih: &dev_ih,
                 prev: &x,
                 time: t_src,
+                xfact: delta / deltas[1],
             };
             // Start from the linear extrapolation of the last two points
             // (ngspice's DEVpred).
@@ -668,6 +749,9 @@ fn march(
                     continue;
                 }
             }
+        } else if ltra_entries.is_some() {
+            // The convolution weights change every step.
+            factor(layout, c, &with_ltra(&layout.matrix(c, Some(step))), t_new)?.solve(&b)
         } else {
             if !cache.contains_key(&key) {
                 if cache.len() > 32 {
@@ -689,12 +773,18 @@ fn march(
                     ih: &dev_ih,
                     prev: &x,
                     time: t_src,
+                    xfact: delta / deltas[1],
                 },
             )
         } else {
             Vec::new()
         };
         let new_states = map.after_step(c, layout, &x_new, step, &ih, &new_dev);
+        let lte_ih: Vec<f64> = lte_past
+            .iter()
+            .map(|p| step.history(&p.q, p.last_i))
+            .collect();
+        let lte_new = map.lte_states(c, &new_states, &new_dev, Some((step, &lte_ih)));
 
         // Truncation error check (skipped for the very first step, whose
         // history is only the padded initial point).
@@ -702,17 +792,26 @@ fn march(
         let mut next_delta = delta;
         if !first {
             let sw_limit = crate::devices::switch::step_limit(c, &sw, delta)
-                .min(tline::step_limit(c, layout, &lines, &x_new, t_new, &deltas));
+                .min(tline::step_limit(c, layout, &lines, &x_new, t_new, &deltas))
+                .min(ltra.step_limit(c));
             let lte = |ord: usize| {
                 let growth = if ord > 2 { HIGH_ORDER_GROWTH } else { 2.0 };
-                (growth * delta).min(sw_limit).min(truncation_limit(
-                    &opt,
-                    formula,
-                    &new_states,
-                    &past,
-                    &deltas,
-                    ord,
-                ))
+                let mut limit = (growth * delta).min(sw_limit).min(truncation_limit(
+                    &opt, formula, &lte_new, &lte_past, &deltas, ord,
+                ));
+                if ord > 2 {
+                    // Beyond ngspice's orders, also every terminal charge
+                    // (junctions included), for safety.
+                    limit = limit.min(truncation_limit(
+                        &opt,
+                        formula,
+                        &new_states,
+                        &past,
+                        &deltas,
+                        ord,
+                    ));
+                }
+                limit
             };
             let mut new_delta = lte(order);
             if new_delta <= 0.9 * delta {
@@ -736,7 +835,8 @@ fn march(
                 // when that allows a 5% longer step, and back down from
                 // order 3 or more when the lower order allows at least as
                 // long a step.
-                let calm = !oscillating(&new_states, &past, &deltas);
+                let calm = !oscillating(&lte_new, &lte_past, &deltas)
+                    && !oscillating(&new_states, &past, &deltas);
                 let up = if calm && order < max_order && order < since_bp {
                     lte(order + 1)
                 } else {
@@ -758,12 +858,19 @@ fn march(
         }
 
         // Accept the step.
-        for (p, n) in past.iter_mut().zip(&new_states) {
+        for (p, n) in past
+            .iter_mut()
+            .zip(&new_states)
+            .chain(lte_past.iter_mut().zip(&lte_new))
+        {
             p.q.copy_within(0..MAX_ORDER, 1);
             p.q[0] = n.q;
             p.last_i = n.i;
         }
         for time in tline::accept(c, layout, &mut lines, &x_new, t_new, &deltas, min_break) {
+            tline::set_break(&mut bps, time, t_new, min_break, run.tstop);
+        }
+        for time in ltra.accept(c, layout, &x_new, t_new) {
             tline::set_break(&mut bps, time, t_new, min_break, run.tstop);
         }
         deltas.copy_within(0..MAX_ORDER, 1);

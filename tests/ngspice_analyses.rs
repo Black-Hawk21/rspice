@@ -1,4 +1,4 @@
-//! Cross-check `.noise`, `.tf` and `.four` against ngspice.
+//! Cross-check `.noise`, `.tf`, `.four` and `.meas` against ngspice.
 //!
 //! Every deck in `examples/` with one of these analyses is run through
 //! rspice and through `ngspice -b`:
@@ -15,6 +15,9 @@
 //!   THD to 2% of its value or 0.05 points. The transient waveforms
 //!   themselves differ slightly (different time steps), hence the looser
 //!   tolerance.
+//! - `.meas`: every result ngspice prints, to a relative error of 1e-5
+//!   (ngspice prints six digits) for linear circuits and 1e-3 with
+//!   semiconductors; a measurement that fails in ngspice must fail here.
 //!
 //! Skipped when ngspice is not installed, unless `RSPICE_REQUIRE_NGSPICE=1`.
 
@@ -296,6 +299,240 @@ fn check_four(name: &str, c: &Circuit, deck: &str, work: &Path) -> Vec<String> {
     failures
 }
 
+/// `.meas` results as ngspice prints them in batch mode
+/// (`name = value ...`). ngspice reports failures on stderr, so a
+/// measurement missing here failed.
+fn parse_meas(stdout: &str) -> HashMap<String, f64> {
+    let mut values = HashMap::new();
+    for l in stdout.lines() {
+        let Some((k, rest)) = l.split_once('=') else {
+            continue;
+        };
+        let k = k.trim();
+        if k.is_empty() || k.contains(' ') || l.starts_with(' ') {
+            continue;
+        }
+        if let Some(v) = rest.split_whitespace().next().and_then(|v| v.parse().ok()) {
+            values.insert(k.to_string(), v);
+        }
+    }
+    values
+}
+
+fn check_meas(name: &str, c: &Circuit, deck: &str, work: &Path, tol: f64) -> Vec<String> {
+    let stdout = run_ngspice(deck, "", work);
+    let theirs = parse_meas(&stdout);
+    let (_, ours) = rspice::analysis::run_all_meas(c, rspice::analysis::AcFormat::MagPhase)
+        .unwrap_or_else(|e| panic!("{}: {}", name, e));
+    let mut failures = Vec::new();
+    for m in &ours {
+        match theirs.get(&m.name) {
+            Some(&t) => {
+                let err = (m.value - t).abs() / t.abs().max(1e-30);
+                if !(err <= tol || (m.value - t).abs() < 1e-15) {
+                    failures.push(format!(
+                        "{}: .meas {} = {:e}, ngspice {:e}",
+                        name, m.name, m.value, t
+                    ));
+                }
+            }
+            None if !m.value.is_nan() => failures.push(format!(
+                "{}: .meas {} = {:e}, but fails in ngspice",
+                name, m.name, m.value
+            )),
+            None => {}
+        }
+    }
+    failures
+}
+
+/// DC `.sens`: every sensitivity rspice computes must match ngspice's,
+/// element values and semiconductor parameters alike. AC
+/// sensitivities are not compared: ngspice 42 reports wrong values (see
+/// `tests/analyses.rs` for the finite-difference check).
+fn check_sens(name: &str, c: &Circuit, deck: &str, work: &Path, tol: f64) -> Vec<String> {
+    let mut failures = Vec::new();
+    if c.sens.as_ref().is_some_and(|s| s.ac.is_some()) {
+        return failures;
+    }
+    let theirs = printed_values(&run_ngspice(deck, "print all", work));
+    let ours = rspice::analysis::sens::sens_dc(c).unwrap();
+    // Where ngspice 42 is wrong, as finite differences of the operating
+    // point show: a diode's RS (ngspice does not update the series
+    // conductance, so it reports 0) and a MOSFET's IS (ngspice reports
+    // -21192 where re-solving gives -3909 V/A in `sens_dc_mos_jfet`).
+    // MOSFET levels 2, 3, 6 and 9: ngspice's results are off by up to
+    // orders of magnitude (TOX, U0, DELTA, IS, L, W) from re-solving its
+    // own operating point; the unit tests in `sens.rs` check these against
+    // finite differences instead.
+    let higher_level = |dev: &str| {
+        c.devices.iter().any(|d| {
+            d.name == dev
+                && d.source.as_ref().is_some_and(|s| {
+                    s.letter == b'm' && s.card.params.iter().any(|(k, v)| k == "level" && *v != 1.0)
+                })
+        })
+    };
+    let ngspice_wrong = |n: &str| {
+        let dev = n.split([':', '_']).next().unwrap_or(n);
+        higher_level(dev)
+            || n.split_once(':').is_some_and(|(dev, p)| {
+                (dev.starts_with('d') && p == "rs") || (dev.starts_with('m') && p == "is")
+            })
+    };
+    for (n, col) in ours.names.iter().zip(&ours.data) {
+        if ngspice_wrong(n) {
+            continue;
+        }
+        match theirs.get(n) {
+            Some(&t) => {
+                // ngspice reports parameters without effect as ~1e-10
+                // (round-off of its reload), not 0.
+                if rel_err(col[0], t, 1e-12) > tol && (col[0] - t).abs() > 1e-9 {
+                    failures.push(format!(
+                        "{}: sens {} = {:e}, ngspice {:e}",
+                        name, n, col[0], t
+                    ));
+                }
+            }
+            None => failures.push(format!("{}: ngspice has no sensitivity {}", name, n)),
+        }
+    }
+    failures
+}
+
+/// `.pz`: the same poles and zeros, in the same order (ngspice prints six
+/// digits; with semiconductors the operating points differ slightly).
+fn check_pz(name: &str, c: &Circuit, deck: &str, work: &Path, tol: f64) -> Vec<String> {
+    let stdout = run_ngspice(deck, "print all", work);
+    let mut theirs: HashMap<String, (f64, f64)> = HashMap::new();
+    for l in stdout.lines() {
+        let Some((k, v)) = l.split_once(" = ") else {
+            continue;
+        };
+        let k = k.trim();
+        if !(k.starts_with("pole(") || k.starts_with("zero(")) {
+            continue;
+        }
+        if let Some((re, im)) = v.trim().split_once(',') {
+            if let (Ok(re), Ok(im)) = (re.trim().parse(), im.trim().parse()) {
+                theirs.insert(k.to_string(), (re, im));
+            }
+        }
+    }
+    let r = rspice::analysis::pz::pz(c).unwrap();
+    let mut failures = Vec::new();
+    let mut count = 0;
+    for (kind, roots) in [("pole", &r.poles), ("zero", &r.zeros)] {
+        let scale = roots.iter().fold(0.0f64, |m, z| m.max(z.abs()));
+        for (k, z) in roots.iter().enumerate() {
+            let key = format!("{}({})", kind, k + 1);
+            count += 1;
+            match theirs.get(&key) {
+                Some(&(re, im)) => {
+                    let d = ((z.re - re).powi(2) + (z.im - im).powi(2)).sqrt();
+                    if d > tol * z.abs() + 1e-9 * scale {
+                        failures.push(format!(
+                            "{}: {} = {:e}{:+e}j, ngspice {:e}{:+e}j",
+                            name, key, z.re, z.im, re, im
+                        ));
+                    }
+                }
+                None => failures.push(format!("{}: ngspice has no {}", name, key)),
+            }
+        }
+    }
+    if count != theirs.len() {
+        failures.push(format!(
+            "{}: {} roots, ngspice {}",
+            name,
+            count,
+            theirs.len()
+        ));
+    }
+    failures
+}
+
+/// `.disto` against ngspice: every node voltage of every result plot
+/// (harmonics, or intermodulation products), relative to the largest
+/// value of that signal over the sweep.
+fn check_disto(name: &str, c: &Circuit, deck: &str, work: &Path, tol: f64) -> Vec<String> {
+    use rspice::analysis::disto::{disto, DistoResult};
+    let plots = match disto(c).unwrap() {
+        DistoResult::Harmonics { second, third } => vec![("2f1", second), ("3f1", third)],
+        DistoResult::Intermod { sum, diff, third } => {
+            vec![("f1+f2", sum), ("f1-f2", diff), ("2f1-f2", third)]
+        }
+    };
+    let volts: Vec<String> = plots[0]
+        .1
+        .names
+        .iter()
+        .filter(|n| n.starts_with("v("))
+        .cloned()
+        .collect();
+    let mut control = String::new();
+    for k in 0..plots.len() {
+        control.push_str(&format!(
+            "setplot disto{}\nwrdata disto_{}.txt {}\n",
+            k + 1,
+            k,
+            volts.join(" ")
+        ));
+    }
+    run_ngspice(deck, control.trim_end(), work);
+    // ngspice 42's level 1 to 3 MOSFETs take the first-order kernel where
+    // the 2 f1 one belongs in their 2 f1 - f2 product (mos1dist.c,
+    // mos2dist.c, mos3dist.c), so that product is not comparable there.
+    let mos_bug = c.devices.iter().any(|d| {
+        matches!(d.kind, rspice::devices::DeviceKind::Mosfet(ref m) if m.model.level <= 3 || m.model.level == 9)
+    });
+    let mut failures = Vec::new();
+    for (k, (label, ours)) in plots.iter().enumerate() {
+        if *label == "2f1-f2" && mos_bug {
+            continue;
+        }
+        let text = std::fs::read_to_string(work.join(format!("disto_{}.txt", k))).unwrap();
+        let rows: Vec<Vec<f64>> = text
+            .lines()
+            .skip(1)
+            .map(|l| l.split_whitespace().map(|x| x.parse().unwrap()).collect())
+            .collect();
+        if rows.len() != ours.freq.len() {
+            failures.push(format!(
+                "{}: disto {}: {} points, ngspice {}",
+                name,
+                label,
+                ours.freq.len(),
+                rows.len()
+            ));
+            continue;
+        }
+        let plot_peak = rows
+            .iter()
+            .flat_map(|r| r[1..].chunks(2).map(|z| z[0].hypot(z[1])))
+            .fold(0.0f64, f64::max);
+        for (j, v) in volts.iter().enumerate() {
+            let col = ours.signal(v).unwrap();
+            let theirs: Vec<rspice::complex::Complex> = rows
+                .iter()
+                .map(|r| rspice::complex::Complex::new(r[1 + 2 * j], r[2 + 2 * j]))
+                .collect();
+            let peak = theirs.iter().fold(0.0f64, |m, z| m.max(z.abs()));
+            for (i, (a, b)) in col.iter().zip(&theirs).enumerate() {
+                if (*a - *b).abs() > tol * peak + 1e-12 * plot_peak {
+                    failures.push(format!(
+                        "{}: disto {} {} at f = {:e}: {}, ngspice {}",
+                        name, label, v, ours.freq[i], a, b
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    failures
+}
+
 #[test]
 fn analyses_match_ngspice() {
     if !ngspice_available() {
@@ -312,14 +549,26 @@ fn analyses_match_ngspice() {
         .filter(|p| p.extension().is_some_and(|e| e == "cir"))
         .collect();
     decks.sort();
+    // RSPICE_EXAMPLE=part restricts the run to matching decks.
+    if let Ok(part) = std::env::var("RSPICE_EXAMPLE") {
+        decks.retain(|p| p.to_string_lossy().contains(&part));
+    }
 
     let mut failures = Vec::new();
     let mut checked = 0;
+    let mut meas_checked = 0;
     for path in decks {
         let name = path.file_stem().unwrap().to_string_lossy().to_string();
         let deck = std::fs::read_to_string(&path).unwrap();
         let circuit = rspice::netlist::parse_file(&path).unwrap();
-        if circuit.noise.is_none() && circuit.tf.is_none() && circuit.four.is_empty() {
+        if circuit.noise.is_none()
+            && circuit.sens.is_none()
+            && circuit.pz.is_none()
+            && circuit.disto.is_none()
+            && circuit.tf.is_none()
+            && circuit.four.is_empty()
+            && circuit.meas.is_empty()
+        {
             continue;
         }
         let work =
@@ -339,9 +588,31 @@ fn analyses_match_ngspice() {
         if !circuit.four.is_empty() {
             failures.extend(check_four(&name, &circuit, &deck, &work));
         }
+        if circuit.pz.is_some() {
+            failures.extend(check_pz(&name, &circuit, &deck, &work, tol.max(1e-5)));
+        }
+        if circuit.disto.is_some() {
+            failures.extend(check_disto(&name, &circuit, &deck, &work, 1e-3));
+        }
+        if circuit.sens.is_some() {
+            // ngspice prints five digits.
+            failures.extend(check_sens(&name, &circuit, &deck, &work, tol.max(2e-5)));
+        }
+        if !circuit.meas.is_empty() {
+            let tol = if circuit.devices.is_empty() {
+                1e-5
+            } else {
+                1e-3
+            };
+            failures.extend(check_meas(&name, &circuit, &deck, &work, tol));
+            meas_checked += 1;
+        }
         checked += 1;
         let _ = std::fs::remove_dir_all(&work);
     }
-    assert!(checked >= 3, "expected .noise, .tf and .four example decks");
+    if std::env::var("RSPICE_EXAMPLE").is_err() {
+        assert!(checked >= 3, "expected .noise, .tf and .four example decks");
+        assert!(meas_checked >= 3, "expected .meas example decks");
+    }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }

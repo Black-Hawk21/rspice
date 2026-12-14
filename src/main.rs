@@ -6,12 +6,13 @@ const USAGE: &str =
     "usage: rspice <netlist> [-o output.csv] [--ac-format mag-phase|re-im] [--stats]
 
 Runs the analyses in a SPICE netlist (.op, .dc, .ac, .tran, .noise, .tf,
-.four) and writes the results as CSV (time, frequency or swept value, node
+.four, .meas) and writes the results as CSV (time, frequency or swept value, node
 voltages v(...), branch currents i(...)) to stdout or a file. .ac results have
 two columns per signal: mag(v(out)) and phase(v(out)) in degrees (the
 default), or re(v(out)) and im(v(out)) with --ac-format re-im. .noise writes
 spectra (noise) and integrated totals (noise-total), .four a harmonic table
-(four) and the THD (four-thd). When the deck has more than one result table,
+(four) and the THD (four-thd), .meas one row of results per analysis
+(meas-tran, meas-dc, meas-ac; NaN where a measurement failed). When the deck has more than one result table,
 each gets its own file (output-op.csv, output-ac.csv, output-noise.csv,
 output-noise-total.csv, ...) or, on stdout, its own block after a
 '# <analysis>' line.
@@ -60,8 +61,13 @@ fn main() -> ExitCode {
     for w in &circuit.warnings {
         eprintln!("warning: {}", w);
     }
-    let results = match rspice::analysis::run_all_with(&circuit, ac_format) {
-        Ok(r) => r,
+    let results = match rspice::analysis::run_all_meas(&circuit, ac_format) {
+        Ok((r, meas)) => {
+            for m in meas.iter().filter_map(|m| m.error.as_ref()) {
+                eprintln!("warning: {}", m);
+            }
+            r
+        }
         Err(e) => return fail(&e.to_string()),
     };
     let multiple = results.len() > 1;

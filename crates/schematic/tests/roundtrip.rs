@@ -359,7 +359,16 @@ fn random_circuits_keep_their_topology() {
             .elements
             .iter()
             .map(|e| (e.name.clone(), vec![e.pos, e.neg]))
-            .chain(c.devices.iter().map(|d| (d.name.clone(), d.nodes.clone())))
+            .chain(c.devices.iter().map(|d| {
+                // A BJT also lists its base again and its substrate
+                // (ground): compare the schematic pins only.
+                let n = if d.name.starts_with('q') {
+                    3
+                } else {
+                    d.nodes.len()
+                };
+                (d.name.clone(), d.nodes[..n].to_vec())
+            }))
             .collect();
         assert_eq!(parsed.len(), num_elems, "case {}\n{}", case, text);
         // Intended node -> parsed node must be a consistent bijection.

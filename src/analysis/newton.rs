@@ -34,6 +34,14 @@ pub struct ChargeHistory {
     /// Meyer capacitances; a step uses the average of its two ends, as
     /// SPICE does.
     pub meyer: Mat,
+    /// The device's truncation-error charges ([`Device::lte_slots`]):
+    /// `qlte[k]` is the charge of slot `k`, with the Meyer part integrated
+    /// as ngspice integrates its `qgs`, `qgd`, `qgb`.
+    pub qlte: [f64; MAX_TERMINALS],
+    /// The Meyer part of `qlte`.
+    pub qlte_meyer: [f64; MAX_TERMINALS],
+    /// `qm` at the accepted point before this one (for the predictor).
+    pub qm_prev: [f64; MAX_TERMINALS],
 }
 
 /// Meyer capacitances averaged over a step.
@@ -63,6 +71,10 @@ pub enum Integration<'a> {
         prev: &'a [f64],
         /// Time at the end of the step (read by behavioural sources).
         time: f64,
+        /// `delta / delta_old`: on the first iteration the Meyer charges
+        /// are extrapolated from the last two points by this factor, as
+        /// ngspice's MOSFETs do in `MODEINITPRED`.
+        xfact: f64,
     },
 }
 
@@ -119,6 +131,10 @@ pub fn charge_history(c: &Circuit, x: &[f64], integ: Integration) -> Vec<ChargeH
         .map(|(k, d)| {
             let v = terminal_voltages(d, x);
             let e = d.eval(&v);
+            let qm_prev = match integ {
+                Integration::Tran { hist, .. } => hist[k].qm,
+                Integration::Dc => [0.0; MAX_TERMINALS],
+            };
             let (i, qm) = match integ {
                 Integration::Tran { step, hist, ih, .. } => {
                     let q = total_charge(&e, &v, &hist[k]);
@@ -130,12 +146,33 @@ pub fn charge_history(c: &Circuit, x: &[f64], integ: Integration) -> Vec<ChargeH
                 }
                 Integration::Dc => ([0.0; MAX_TERMINALS], [0.0; MAX_TERMINALS]),
             };
+            let mut qlte_meyer = [0.0; MAX_TERMINALS];
+            for (s, slot) in d.lte_slots().iter().enumerate() {
+                let Some((a, b)) = *slot else { continue };
+                let vab = v[a] - v[b];
+                qlte_meyer[s] = match integ {
+                    // ngspice's transient operating point: C v.
+                    Integration::Dc => -e.meyer[a][b] * vab,
+                    Integration::Tran { hist, .. } => {
+                        let h = &hist[k];
+                        let cavg = -0.5 * (e.meyer[a][b] + h.meyer[a][b]);
+                        h.qlte_meyer[s] + cavg * (vab - (h.v[a] - h.v[b]))
+                    }
+                };
+            }
+            let mut qlte = e.qlte;
+            for (q, m) in qlte.iter_mut().zip(qlte_meyer) {
+                *q += m;
+            }
             ChargeHistory {
                 v,
                 q: e.q,
                 i,
                 qm,
                 meyer: e.meyer,
+                qlte,
+                qlte_meyer,
+                qm_prev,
             }
         })
         .collect()
@@ -154,10 +191,41 @@ pub fn newton(
     max_iter: usize,
     sw: &mut SwitchStates,
 ) -> Result<Vec<f64>, NrFailure> {
+    newton_scaled(c, a, b, x, integ, gshunt, max_iter, sw, 1.0)
+}
+
+/// [`newton`] with the `.nodeset` values scaled by `src_fact`, as the
+/// sources are during source stepping.
+#[allow(clippy::too_many_arguments)]
+fn newton_scaled(
+    c: &Circuit,
+    a: &Matrix,
+    b: &[f64],
+    x: Vec<f64>,
+    integ: Integration,
+    gshunt: f64,
+    max_iter: usize,
+    sw: &mut SwitchStates,
+    src_fact: f64,
+) -> Result<Vec<f64>, NrFailure> {
     let mut iters = 0;
     let mut x = x;
-    newton_counted(c, a, b, &mut x, integ, gshunt, max_iter, sw, &mut iters)?;
+    newton_counted(
+        c, a, b, &mut x, integ, gshunt, max_iter, sw, &mut iters, src_fact,
+    )?;
     Ok(x)
+}
+
+/// ngspice's `INITF` phases of an operating point (`niiter.c`): the first
+/// iteration (`MODEINITJCT`) and those after it until no junction voltage
+/// was limited (`MODEINITFIX`) hold `.nodeset` nodes at their values and
+/// `OFF` devices at zero bias; after that (`MODEINITFLOAT`) everything is
+/// free.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Jct,
+    Fix,
+    Float,
 }
 
 /// [`newton`] in place on `x`, adding the number of iterations taken to
@@ -173,13 +241,34 @@ fn newton_counted(
     max_iter: usize,
     sw: &mut SwitchStates,
     iters: &mut usize,
+    src_fact: f64,
 ) -> Result<(), NrFailure> {
+    // ngspice 42's NIiter never gives up before 100 iterations, whatever
+    // ITL1, ITL2 or ITL4 say (those still steer GMIN and source stepping).
+    let max_iter = max_iter.max(100);
     let first_mode = std::mem::replace(&mut sw.first, FirstMode::Float);
+    let has_nodeset = !c.nodesets.is_empty();
+    let initf = matches!(integ, Integration::Dc)
+        && first_mode == FirstMode::Init
+        && (has_nodeset || c.devices.iter().any(|d| d.off));
+    let mut phase = if initf { Phase::Jct } else { Phase::Float };
+    // One more iteration after leaving MODEINITFIX when there are
+    // nodesets (ngspice's `ipass`).
+    let mut ipass = false;
+    if initf {
+        // ngspice also starts the iteration from the nodeset values.
+        for &(n, v) in &c.nodesets {
+            if let Some(r) = Layout::row(n) {
+                x[r] = v * src_fact;
+            }
+        }
+    }
     let nodes = c.num_nodes() - 1;
     let mut last: Vec<Option<[f64; MAX_TERMINALS]>> = vec![None; c.devices.len()];
     // Starting from a real previous solution there is nothing to initialise.
     let reference = match integ {
         Integration::Tran { prev, .. } => Some(prev),
+        Integration::Dc if initf => None,
         Integration::Dc => x.iter().any(|&v| v != 0.0).then_some(x.as_slice()),
     };
     if let Some(r) = reference {
@@ -188,6 +277,7 @@ fn newton_counted(
         }
     }
     let branch = Layout::new(c, &[]).branch;
+    let mut two_back: Option<Vec<f64>> = None;
     for iter in 0..max_iter {
         *iters += 1;
         let mut m = a.clone();
@@ -209,15 +299,40 @@ fn newton_counted(
         };
         limited_any |= crate::devices::switch::stamp_newton(c, &branch, x_sw, sw, mode, &mut m);
         for (k, d) in c.devices.iter().enumerate() {
-            let (vl, limited) = d.limit(terminal_voltages(d, x), last[k]);
+            let (vl, limited) = if d.off && phase != Phase::Float {
+                ([0.0; MAX_TERMINALS], false)
+            } else {
+                d.limit(terminal_voltages(d, x), last[k])
+            };
             last[k] = Some(vl);
             limited_any |= limited;
             let e = d.eval(&vl);
             let mut i = e.i;
             let mut g = e.g;
-            if let Integration::Tran { step, hist, ih, .. } = integ {
+            if let Integration::Tran {
+                step,
+                hist,
+                ih,
+                xfact,
+                ..
+            } = integ
+            {
                 let alpha = step.ag[0];
-                let q = total_charge(&e, &vl, &hist[k]);
+                let h = &hist[k];
+                let mut q = total_charge(&e, &vl, h);
+                if iter == 0
+                    && matches!(
+                        d.kind,
+                        crate::devices::DeviceKind::Mosfet(_)
+                            | crate::devices::DeviceKind::Vdmos(_)
+                    )
+                {
+                    // MODEINITPRED: the Meyer charges are extrapolated,
+                    // not integrated from the capacitances.
+                    for (t, qt) in q.iter_mut().enumerate() {
+                        *qt = e.q[t] + (1.0 + xfact) * h.qm[t] - xfact * h.qm_prev[t];
+                    }
+                }
                 let ic = cap_currents(&q, step, &ih[k]);
                 let meyer = avg_meyer(&e, &hist[k]);
                 for t in 0..MAX_TERMINALS {
@@ -244,6 +359,17 @@ fn newton_counted(
                 m.add(r, r, gshunt);
             }
         }
+        if phase != Phase::Float {
+            // ngspice pins a nodeset node (with 1e10 on the diagonal when
+            // branch currents also enter its row).
+            const PIN: f64 = 1e10;
+            for &(n, v) in &c.nodesets {
+                if let Some(r) = Layout::row(n) {
+                    m.add(r, r, PIN);
+                    rhs[r] += PIN * v * src_fact;
+                }
+            }
+        }
         let lu = Lu::factor(&m).map_err(|e| NrFailure::Singular(e.column))?;
         let x_new = lu.solve(&rhs);
         if x_new.iter().any(|v| !v.is_finite()) {
@@ -254,9 +380,49 @@ fn newton_counted(
             let tol = if k < nodes { opt.vntol } else { opt.abstol };
             (n - o).abs() <= opt.reltol * n.abs().max(o.abs()) + tol
         });
+        // A two-cycle (the iterate returns to where it was two iterations
+        // ago, as Meyer capacitances can make it at the saturation edge,
+        // whatever the step): take the midpoint. This only acts after
+        // ngspice's usual iteration counts, where ngspice converges or
+        // fails by a hair's breadth on the same kind of cycle.
+        let mut x_new = x_new;
+        if iter >= 20 && !converged {
+            if let Some(older) = &two_back {
+                let same = x_new
+                    .iter()
+                    .zip(older.iter())
+                    .enumerate()
+                    .all(|(k, (&n, &o))| {
+                        let tol = if k < nodes { opt.vntol } else { opt.abstol };
+                        (n - o).abs() <= opt.reltol * n.abs().max(o.abs()) + tol
+                    });
+                if same {
+                    for (n, o) in x_new.iter_mut().zip(x.iter()) {
+                        *n = 0.5 * (*n + o);
+                    }
+                }
+            }
+        }
+        two_back = Some(x.clone());
         *x = x_new;
-        if converged && !limited_any && iter > 0 {
-            return Ok(());
+        match phase {
+            Phase::Jct => phase = Phase::Fix,
+            Phase::Fix => {
+                if !limited_any {
+                    phase = Phase::Float;
+                }
+                ipass = has_nodeset;
+            }
+            Phase::Float => {
+                if converged && !limited_any && iter > 0 {
+                    if ipass {
+                        ipass = false;
+                        continue;
+                    }
+                    return Ok(());
+                }
+                ipass = false;
+            }
         }
     }
     Err(NrFailure::NoConvergence)
@@ -295,7 +461,16 @@ pub fn solve_dc_last(
     sw: &mut SwitchStates,
 ) -> Result<Vec<f64>, (NrFailure, Vec<f64>)> {
     let first_mode = sw.first;
-    let first = match newton(c, a, b, x0, Integration::Dc, 0.0, DC_MAX_ITER, sw) {
+    let first = match newton(
+        c,
+        a,
+        b,
+        x0,
+        Integration::Dc,
+        0.0,
+        c.options.itl1.unwrap_or(DC_MAX_ITER),
+        sw,
+    ) {
         Ok(x) => return Ok(x),
         Err(e) => e,
     };
@@ -317,7 +492,8 @@ fn dynamic_gmin(
     first_mode: FirstMode,
 ) -> Option<Vec<f64>> {
     const GMIN_FACTOR: f64 = 10.0;
-    let gtarget = crate::analysis::mna::GMIN;
+    let gtarget = c.options.gmin;
+    let itl2 = c.options.itl2;
     let mut x = vec![0.0; b.len()];
     let mut old_x = x.clone();
     let mut old_sw = sw.clone();
@@ -335,9 +511,10 @@ fn dynamic_gmin(
             &mut xt,
             Integration::Dc,
             diag,
-            ITL2,
+            itl2,
             sw,
             &mut iters,
+            1.0,
         ) {
             Ok(()) => {
                 x = xt;
@@ -347,10 +524,10 @@ fn dynamic_gmin(
                 }
                 old_x.clone_from(&x);
                 old_sw = sw.clone();
-                if iters <= ITL2 / 4 {
+                if iters <= itl2 / 4 {
                     factor = (factor * factor.sqrt()).min(GMIN_FACTOR);
                 }
-                if iters > 3 * ITL2 / 4 {
+                if iters > 3 * itl2 / 4 {
                     factor = factor.sqrt().max(1.00005);
                 }
                 old_gmin = diag;
@@ -372,7 +549,17 @@ fn dynamic_gmin(
             }
         }
     }
-    newton(c, a, b, x, Integration::Dc, 0.0, ITL1, sw).ok()
+    newton(
+        c,
+        a,
+        b,
+        x,
+        Integration::Dc,
+        0.0,
+        c.options.itl1.unwrap_or(ITL1),
+        sw,
+    )
+    .ok()
 }
 
 /// `gillespie_src` of ngspice's `cktop.c`.
@@ -383,12 +570,13 @@ fn gillespie_src(
     sw: &mut SwitchStates,
     first_mode: FirstMode,
 ) -> Result<Vec<f64>, Vec<f64>> {
+    let itl2 = c.options.itl2;
     let scaled = |f: f64| -> Vec<f64> { b.iter().map(|v| v * f).collect() };
     let mut x = vec![0.0; b.len()];
     sw.first = first_mode;
     // All sources at zero, with a GMIN ladder if that alone fails.
     let zero = scaled(0.0);
-    let mut ok = match newton(c, a, &zero, x.clone(), Integration::Dc, 0.0, ITL2, sw) {
+    let mut ok = match newton_scaled(c, a, &zero, x.clone(), Integration::Dc, 0.0, itl2, sw, 0.0) {
         Ok(xn) => {
             x = xn;
             true
@@ -396,9 +584,9 @@ fn gillespie_src(
         Err(_) => false,
     };
     if !ok {
-        let mut diag = crate::analysis::mna::GMIN * 1e10;
+        let mut diag = c.options.gmin * 1e10;
         for _ in 0..=10 {
-            match newton(c, a, &zero, x.clone(), Integration::Dc, diag, ITL2, sw) {
+            match newton_scaled(c, a, &zero, x.clone(), Integration::Dc, diag, itl2, sw, 0.0) {
                 Ok(xn) => {
                     x = xn;
                     ok = true;
@@ -429,9 +617,10 @@ fn gillespie_src(
             &mut x,
             Integration::Dc,
             0.0,
-            ITL2,
+            itl2,
             sw,
             &mut iters,
+            src_fact,
         );
         sw.first = FirstMode::Float;
         match res {
@@ -440,10 +629,10 @@ fn gillespie_src(
                 old_x.clone_from(&x);
                 old_sw = sw.clone();
                 src_fact = conv_fact + raise;
-                if iters <= ITL2 / 4 {
+                if iters <= itl2 / 4 {
                     raise *= 1.5;
                 }
-                if iters > 3 * ITL2 / 4 {
+                if iters > 3 * itl2 / 4 {
                     raise *= 0.5;
                 }
             }

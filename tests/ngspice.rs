@@ -307,14 +307,20 @@ fn examples_match_ngspice() {
         .collect();
     decks.sort();
     assert!(!decks.is_empty());
+    // RSPICE_EXAMPLE=part restricts the run to matching decks.
+    if let Ok(part) = std::env::var("RSPICE_EXAMPLE") {
+        decks.retain(|p| p.to_string_lossy().contains(&part));
+    }
 
     let mut failures = Vec::new();
     for path in decks {
         let name = path.file_stem().unwrap().to_string_lossy().to_string();
         let deck = std::fs::read_to_string(&path).unwrap();
         let circuit = rspice::netlist::parse_file(&path).unwrap();
-        if circuit.noise.is_some() || circuit.tf.is_some() {
-            // Compared by tests/ngspice_analyses.rs.
+        let main =
+            circuit.tran.is_some() || circuit.dc.is_some() || circuit.ac.is_some() || circuit.op;
+        if circuit.noise.is_some() || circuit.tf.is_some() || !main {
+            // Compared by tests/ngspice_analyses.rs (also `.sens` and `.pz`).
             continue;
         }
         let work =

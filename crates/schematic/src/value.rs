@@ -40,30 +40,63 @@ pub fn parse_spice_number(s: &str) -> Option<f64> {
             i = j;
         }
     }
-    let number: f64 = lower[..i].parse().ok()?;
     let rest = &lower[i..];
     if !rest.bytes().all(|c| c.is_ascii_alphabetic()) {
         return None;
     }
-    let scale = if rest.starts_with("meg") {
-        1e6
-    } else if rest.starts_with("mil") {
-        25.4e-6
-    } else {
-        match rest.as_bytes().first() {
-            Some(b't') => 1e12,
-            Some(b'g') => 1e9,
-            Some(b'k') => 1e3,
-            Some(b'm') => 1e-3,
-            Some(b'u') => 1e-6,
-            Some(b'n') => 1e-9,
-            Some(b'p') => 1e-12,
-            Some(b'f') => 1e-15,
-            Some(b'a') => 1e-18,
-            _ => 1.0,
+    // The value as ngspice's INPevaluate (and the rspice parser) compute
+    // it: all digits in one mantissa, times a power of ten.
+    let (mut mantis, mut expo, mut sign) = (0.0f64, 0i32, 1.0);
+    let mut k = 0;
+    if b[0] == b'-' || b[0] == b'+' {
+        if b[0] == b'-' {
+            sign = -1.0;
         }
+        k = 1;
+    }
+    let mut frac = false;
+    while k < i {
+        match b[k] {
+            b'.' => frac = true,
+            d @ b'0'..=b'9' => {
+                mantis = 10.0 * mantis + f64::from(d - b'0');
+                if frac {
+                    expo -= 1;
+                }
+            }
+            b'e' => {
+                let e: i32 = lower[k + 1..i].parse().ok()?;
+                expo = expo.saturating_add(e);
+                break;
+            }
+            _ => return None,
+        }
+        k += 1;
+    }
+    if rest.starts_with("meg") {
+        expo += 6;
+    } else if rest.starts_with("mil") {
+        expo -= 6;
+        mantis *= 25.4;
+    } else {
+        expo += match rest.as_bytes().first() {
+            Some(b't') => 12,
+            Some(b'g') => 9,
+            Some(b'k') => 3,
+            Some(b'm') => -3,
+            Some(b'u') => -6,
+            Some(b'n') => -9,
+            Some(b'p') => -12,
+            Some(b'f') => -15,
+            Some(b'a') => -18,
+            _ => 0,
+        };
+    }
+    let v = if expo == 0 {
+        sign * mantis
+    } else {
+        sign * mantis * 10f64.powf(f64::from(expo))
     };
-    let v = number * scale;
     v.is_finite().then_some(v)
 }
 

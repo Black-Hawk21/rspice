@@ -204,6 +204,14 @@ pub fn noise(c: &Circuit) -> Result<NoiseResult, SimError> {
                 Some((dev, src)) => (dev.to_string(), src.to_string()),
                 None => (e.name.clone(), "thermal".to_string()),
             };
+            // ngspice's VDMOS has no noise in RG, RB or RDS.
+            if matches!(source.as_str(), "rg" | "rb" | "rds")
+                && c.devices
+                    .iter()
+                    .any(|d| d.name == element && matches!(d.kind, DeviceKind::Vdmos(_)))
+            {
+                continue;
+            }
             gens.push(Generator {
                 separator: separator(&element),
                 element,
