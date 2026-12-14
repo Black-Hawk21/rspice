@@ -15,14 +15,19 @@ check results.
 | Noise (`.noise`) | done: resistor and series-resistance thermal (`RS`, `RB`, `RC`, `RE`, BSIM3 `RSH`), diode / BJT shot and flicker, level 1 MOSFET channel thermal and flicker (`KF`, `AF`), BSIM3 `NOIMOD` 1-6 (with `EF`, `NOIA/B/C`, `EM`); output and input-referred spectra, per-element contributions, integrated totals, as ngspice |
 | Transfer function (`.tf`) | done: DC small-signal gain, input and output resistance for `v(a[,b])` or `i(vsrc)` outputs and V or I inputs |
 | Fourier (`.four`) | done: DC and harmonics 1-9 over the last period of `.tran` output, with THD, as ngspice's defaults (200-point grid, linear interpolation) |
-| Elements | `R`, `C`, `L` (with `M=`, `SCALE=`, `R=`/`C=`/`L=`), independent `V` and `I`, linear controlled sources `E`, `F`, `G`, `H`, coupled inductors `K`; behavioural `B` sources (`V=`/`I=` expressions of node voltages, branch currents and `time`, exact derivatives), `E`/`G` with `VALUE=`, `TABLE` (ngspice's smoothed XSPICE table) and `POLY(n)`, `F`/`H` with `POLY(n)`; switches `S` (`SW` model) and `W` (`CSW` model) with hysteresis, ported from ngspice (state rules and time-step limit); lossless transmission lines `T` (`Z0=`, `TD=` or `F=`/`NL=`, `IC=`), ported from ngspice's `tra` (delay table with quadratic interpolation, breakpoints where a wave bends, exact `exp(-jwTD)` in `.ac`) |
-| Semiconductors | done: diode `D` (with breakdown and `RS`), BJT `Q` (Gummel-Poon with `RB`/`RBM`/`IRB`, `RC`, `RE`, `XCJC`, `XTF`/`VTF`/`ITF`), JFET `J` (`NJF`/`PJF`, ngspice's level 1 with the doping-tail `B`, `RD`/`RS`, gate capacitances, noise `NLEV` 2/3), MOSFET `M` levels 1 and 3 (Meyer gate capacitance, `NSUB`-derived parameters, `M`, `RD`/`RS`/`RSH`) and BSIM3v3.3 (`LEVEL=8` or `49`, see below), from `.model` cards; series resistances become internal nodes named as ngspice (`d1#internal`, `q1#collcx`, `m1#drain`, not printed); Newton-Raphson with junction limiting and ngspice's operating-point fallbacks; linearised for `.ac` |
+| Measurements (`.meas` / `.measure`) | done: port of ngspice's `com_measure2.c` for `tran`, `dc` and `ac`: `TRIG`/`TARG` (with `AT=`), `WHEN`, `FIND ... WHEN` / `AT=`, `AVG`, `MIN`, `MAX`, `MIN_AT`, `MAX_AT`, `PP`, `RMS`, `INTEG`, with `TD`, `FROM`, `TO`, `RISE`/`FALL`/`CROSS` (`LAST`), `vdb`/`vm`/`vp`/`vr`/`vi` in `.ac`, `par('expr')`, and `PARAM='expr'` reading `.param`s and earlier results. `DERIV` and `ERR` fail, as in ngspice 42 |
+| Sensitivity (`.sens`) | done: `.sens v(a[,b])\|i(vsrc) [ac dec\|oct\|lin n f1 f2]`, ngspice's method (`cktsens.c`, perturbation of the linearised system at the operating point) for every resistor, capacitor, inductor and independent source value (`r1`, `v1`, `v1_acmag`, ...) and the model and instance parameters of diodes, BJTs, JFETs and MOSFET levels 1-3, 6, 9 (`q1:bf`, `m1_w`, ...; the device is rebuilt from its card for each perturbation). AC sensitivities are exact derivatives; ngspice 42's AC values are wrong (checked against finite differences) |
+| Distortion (`.disto`) | done: `.disto dec\|oct\|lin n fstart fstop [f2overf1]` with `DISTOF1 mag [phase]` / `DISTOF2 mag [phase]` on V and I sources: second and third harmonics, or the f1+f2, f1-f2 and 2f1-f2 products (f2 fixed at fstart*f2overf1, as ngspice), by a Volterra expansion of every device's conductance and capacitance matrices; amplitudes scaled as ngspice reports them |
+| Pole-zero (`.pz`) | done: `.pz in+ in- out+ out- vol\|cur pol\|zer\|pz` with ngspice's transfer-function definition (AC voltage sources opened, others shorted, unit current drive, `cktpzset.c`); roots as the generalised eigenvalues of `G + sC` (shift-and-invert, Hessenberg QR, Newton polish) instead of ngspice's Muller search, listed in ngspice's order |
+| Elements | `R`, `C`, `L` (with `M=`, `SCALE=`, `R=`/`C=`/`L=`), independent `V` and `I`, linear controlled sources `E`, `F`, `G`, `H`, coupled inductors `K`; behavioural `B` sources (`V=`/`I=` expressions of node voltages, branch currents and `time`, exact derivatives), `E`/`G` with `VALUE=`, `TABLE` (ngspice's smoothed XSPICE table) and `POLY(n)`, `F`/`H` with `POLY(n)`; switches `S` (`SW` model) and `W` (`CSW` model) with hysteresis, ported from ngspice (state rules and time-step limit); lossless transmission lines `T` (`Z0=`, `TD=` or `F=`/`NL=`, `IC=`), ported from ngspice's `tra` (delay table with quadratic interpolation, breakpoints where a wave bends, exact `exp(-jwTD)` in `.ac`); lossy lines `O` with `.model ... LTRA(R= L= G= C= LEN=)`: RLC, RC, LC and RG lines ported from ngspice's `ltra` (impulse-response convolution over the accepted points, exact AC) |
+| Semiconductors | done: diode `D` (with breakdown and `RS`), BJT `Q` (Gummel-Poon with `RB`/`RBM`/`IRB`, `RC`, `RE`, `XCJC`, `XTF`/`VTF`/`ITF`), JFET `J` (`NJF`/`PJF`, ngspice's level 1 with the doping-tail `B`, `RD`/`RS`, gate capacitances, noise `NLEV` 2/3), BJT substrate node and junction (`ISS`, `CJS`, `SUBS`, `AREAB`/`AREAC`), VBIC (`LEVEL=4` or `9`, isothermal), MOSFET `M` levels 1, 2 (Grove-Frohman with `UCRIT`/`UEXP`, `VMAX`/`NEFF`, `XJ`, `NFS`, `DELTA`; ngspice's `mos2load.c`), 3 (Meyer gate capacitance, `NSUB`-derived parameters, `M`, `RD`/`RS`/`RSH`), 6 (n-th power law) and 9, BSIM3v3.3 (`LEVEL=8` or `49`, see below), and VDMOS power MOSFETs (three nodes, `.model ... VDMOS([PCHAN] ...)`, body diode, quasi saturation; no self-heating), from `.model` cards; series resistances become internal nodes named as ngspice (`d1#internal`, `q1#collcx`, `m1#drain`, not printed); Newton-Raphson with junction limiting and ngspice's operating-point fallbacks; linearised for `.ac` |
 | Sources | `DC`, `PULSE`, `SIN`, `EXP`, `PWL`, `AC`; with both a `DC` value and a waveform, `.op`/`.dc`/`.ac`/`.noise`/`.tf` use the `DC` value and `.tran` the waveform, as ngspice |
 | Linear solver | sparse LU (KLU-style: minimum-degree ordering, threshold partial pivoting, pivot sequence reused across Newton iterations, time steps, sweep points and frequencies); the original dense LU with `.options dense` |
 | Netlist front end | done: `.param` and `{expr}` / `'expr'` expressions (ngspice's functions and operators), `.func`, `.subckt` / `X` with parameters and nesting (flattened with ngspice's names: `x1.n1`, `r.x1.r1`), `.global`, `.include`, `.lib FILE SECTION` |
-| Initial conditions | DC operating point by default; `UIC`, device `IC=`, `.ic V(node)=...` |
-| Temperature | done: `.temp`, `.options temp= tnom=`, model `TNOM`, instance `TEMP=`/`DTEMP=`, `.dc TEMP`; ngspice's temperature equations for D (`EG`, `XTI`, `TCV`, `TTT1/2`, `TM1/2`, `TRS1/2`), Q (`EG`, `XTI`, `XTB`, `TRC1/2`, `TRE1/2`), M level 1 and BSIM3 (`b3temp`), and R (`TC1`, `TC2`, `TCE`); thermal noise at each device's temperature. Only the first `.temp` value is simulated; `temper` in B sources stays 27 |
-| MOSFET level 2, BSIM4, lossy lines `O` | not yet (rejected with an error) |
+| Initial conditions | DC operating point by default; `UIC`, device `IC=`, `.ic V(node)=...`; `.nodeset V(node)=...` and device `OFF` hold nodes and junctions while the operating point starts (ngspice's `MODEINITJCT`/`MODEINITFIX`), so they pick the state of a bistable circuit as ngspice does |
+| Temperature | done: `.temp`, `.options temp= tnom=`, model `TNOM`, instance `TEMP=`/`DTEMP=`, `.dc TEMP`; ngspice's temperature equations for D (`EG`, `XTI`, `TCV`, `TTT1/2`, `TM1/2`, `TRS1/2`), Q (`EG`, `XTI`, `XTB`, `TRC1/2`, `TRE1/2`), M level 1 and BSIM3 (`b3temp`), and R (`TC1`, `TC2`, `TCE`); thermal noise at each device's temperature; `temper` in `B` sources and in `R`/`C`/`L` value expressions (re-evaluated at each `.dc TEMP` point). Only the first `.temp` value is simulated (ngspice 42 rejects several values and uses 27 C) |
+| Options | `.options` `reltol abstol vntol chgtol trtol itl1 itl2 itl4 maxord xmu method interp gmin temp tnom defl defw defad defas`; output-only options (`post`, `nomod`, ...) are accepted silently. Numbers are read as ngspice's `INPevaluate` reads them (`1.2` is `12 * 0.1`), so values meeting a threshold exactly behave the same |
+| BSIM4, BJT excess phase (`PTF`), self-heating (VDMOS, VBIC) | not yet (BSIM4 rejected with an error; `PTF` and `RTH` ignored with a warning) |
 
 ## Usage
 
@@ -46,7 +51,14 @@ vector names. `.tf` gives one row: `transfer_function`,
 1e20 and rspice gives the actual resistance). `.four` gives `four` (scale
 `harmonic`, 0 = DC; `freq(...)`, `mag(...)`, `phase(...)` in degrees
 relative to a sine, `norm_mag(...)`, `norm_phase(...)` per signal) and
-`four-thd` (one row, `thd(v(out))` in percent). A nested `.dc` sweep adds the outer element's value as
+`four-thd` (one row, `thd(v(out))` in percent). `.meas` results come as
+`meas-tran`, `meas-dc` and `meas-ac` (one row, one column per measurement,
+NaN where it failed; the reason goes to stderr). `.sens` gives `sens` (one
+row: `d(output)/d(parameter)` per parameter) or, with `ac`, `sens-ac` (complex
+per frequency, like `.ac`). `.disto` gives `disto-2f1` and `disto-3f1`, or with
+`f2overf1` `disto-f1+f2`, `disto-f1-f2` and `disto-2f1-f2` (complex per
+frequency of f1, like `.ac`). `.pz` gives `pz` (one row: `re(pole(1))`,
+`im(pole(1))`, ..., `re(zero(1))`, ...; rad/s). A nested `.dc` sweep adds the outer element's value as
 the second column, with the inner sweep running fastest as in ngspice. When a
 deck has several analyses, `-o out.csv` writes `out-op.csv`, `out-dc.csv`,
 `out-ac.csv`, `out-tran.csv` and so on (stdout gets one block per analysis after a `# op` style line). Currents follow the SPICE sign convention
@@ -94,6 +106,15 @@ M2 d g s b n35 L=0.35u W=2u [AD= AS= PD= PS= NRD= NRS= M= DELVTO= MULU0=]   (BSI
 .noise V(OUT[,REF]) SRC DEC|OCT|LIN N FSTART FSTOP [PTS_PER_SUMMARY]   (SRC needs an AC value)
 .tf V(OUT[,REF])|I(VSRC) SRC
 .four FREQ V(NODE[,NODE])|I(VSRC) ...   (needs .tran)
+.meas tran tpd TRIG v(in) VAL=0.9 RISE=1 TARG v(out) VAL=0.9 FALL=1
+.meas ac f3db WHEN vdb(out)=-3 FALL=1    (also FIND, AVG, MIN, MAX, PP, RMS, INTEG, PARAM=)
+.sens V(OUT[,REF])|I(VSRC) [AC DEC|OCT|LIN N FSTART FSTOP]
+.pz IN+ IN- OUT+ OUT- VOL|CUR POL|ZER|PZ
+.disto DEC 10 1k 100meg [0.9]          (with DISTOF1 [mag [phase]], DISTOF2 on sources)
+O1 a 0 b 0 lline                       .model lline LTRA(R=5 L=250n C=100p LEN=0.5)
+.nodeset v(q)=0 v(qb)=5                (initial guesses for the operating point)
+D1 a k dmod OFF                        (OFF on D, Q, J, M: junctions start at zero)
+.options gmin=1e-12 itl1=100 itl2=50 defl=100u defw=100u
 .end
 ```
 
@@ -241,6 +262,10 @@ cargo test --workspace
   fine-step results. Unit tests in `analysis/mna.rs` check the Gear
   coefficients against the textbook BDF1-6 values and their exactness for
   polynomials on uneven steps.
+- `tests/ngspice_analyses.rs` compares `.noise`, `.tf`, `.four`, `.meas`
+  (every printed result), DC `.sens` and `.pz` (every root, in order) with
+  ngspice; `tests/analyses.rs` checks `.sens ... ac` against finite
+  differences of `.ac`.
 - `tests/ngspice.rs` runs every deck in `examples/` through rspice and
   `ngspice -b` and requires every signal to agree within 0.5% of its range
   (currently all are within 0.05%; the `.dc`/`.op` decks within 1e-8 V). It is skipped if ngspice is not installed,
@@ -322,12 +347,17 @@ Whole simulations:
 - `src/analysis/ac.rs` `.ac` sweep; the small-signal stamps are in
   `mna::stamp_ac`, which gets the operating point so nonlinear devices can
   stamp their linearised models (`AcStamper::transadmittance`)
-- `src/devices/` diode, BJT, MOSFET level 1 and BSIM3 (`bsim3.rs`) models, written once with dual
+- `src/devices/` diode, BJT, VBIC (`vbic.rs`), JFET, MOSFET levels 1/2/3/6/9 (`mosfet.rs`), VDMOS (`vdmos.rs`) and BSIM3 (`bsim3.rs`) models, written once with dual
   numbers (`dual.rs`) so the Newton Jacobian and the small-signal model are
   exact; `devices::small_signal` gives each device's `g` and `C` at an
   operating point
-- `src/analysis/newton.rs` Newton-Raphson, DC fallbacks, device charge
+- `src/analysis/newton.rs` Newton-Raphson (with ngspice's `INITJCT`/`INITFIX`
+  phases for `.nodeset` and `OFF`), DC fallbacks, device charge
   integration for `.tran`
+- `src/analysis/ltra.rs` lossy lines, `src/analysis/disto.rs` `.disto`
+- `src/analysis/meas.rs` `.meas`, `src/analysis/sens.rs` `.sens`,
+  `src/analysis/pz.rs` `.pz` (with a real eigenvalue solver: balancing,
+  Hessenberg reduction, Francis QR)
 - `src/linalg/` linear solvers over real or complex numbers: `sparse.rs`
   (the stamped matrix and sparse LU), `order.rs` (minimum-degree ordering),
   `dense.rs` (dense LU, the reference); `src/complex.rs` complex numbers
@@ -348,5 +378,5 @@ Whole simulations:
 ## Next steps
 
 The remaining gaps to ngspice, in priority order, are in
-[docs/ngspice-gaps.md](docs/ngspice-gaps.md): MOSFET levels 2/3,
-BSIM4, transmission lines, `.meas`, `.sens`, `.pz`.
+[docs/ngspice-gaps.md](docs/ngspice-gaps.md): BSIM4, BJT excess phase,
+self-heating for VDMOS and VBIC.
