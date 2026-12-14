@@ -1,5 +1,6 @@
 //! In-memory circuit representation produced by the netlist parser.
 
+use crate::complex::Complex;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
@@ -200,11 +201,140 @@ fn pulse_params(
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ElementKind {
-    Resistor { r: f64 },
-    Capacitor { c: f64, ic: Option<f64> },
-    Inductor { l: f64, ic: Option<f64> },
-    VoltageSource { wave: Waveform },
-    CurrentSource { wave: Waveform },
+    Resistor {
+        r: f64,
+    },
+    Capacitor {
+        c: f64,
+        ic: Option<f64>,
+    },
+    Inductor {
+        l: f64,
+        ic: Option<f64>,
+    },
+    VoltageSource {
+        wave: Waveform,
+        /// Small-signal stimulus for `.ac` (`AC mag [phase]`), if any.
+        ac: Option<AcPhasor>,
+        /// The `DC` value of a source that also has a waveform: ngspice
+        /// uses it for `.op`, `.dc` and the operating point of `.ac`,
+        /// `.noise` and `.tf`, and the waveform for `.tran`.
+        dc: Option<f64>,
+    },
+    CurrentSource {
+        wave: Waveform,
+        ac: Option<AcPhasor>,
+        dc: Option<f64>,
+    },
+    /// `E`: voltage-controlled voltage source, `v(pos,neg) = gain v(cp,cn)`.
+    Vcvs {
+        cp: NodeId,
+        cn: NodeId,
+        gain: f64,
+    },
+    /// `G`: voltage-controlled current source; `gm v(cp,cn)` flows from
+    /// `pos` through the source into `neg`.
+    Vccs {
+        cp: NodeId,
+        cn: NodeId,
+        gm: f64,
+    },
+    /// `F`: current-controlled current source; `gain i(ctrl)` flows from
+    /// `pos` through the source into `neg`. `ctrl` is the index of the
+    /// element whose branch current controls it.
+    Cccs {
+        ctrl: usize,
+        gain: f64,
+    },
+    /// `H`: current-controlled voltage source, `v(pos,neg) = r i(ctrl)`.
+    Ccvs {
+        ctrl: usize,
+        r: f64,
+    },
+    /// `K`: coupling `k` between the inductors at element indices `l1` and
+    /// `l2` (mutual inductance `k sqrt(L1 L2)`). Its nodes are unused.
+    Mutual {
+        l1: usize,
+        l2: usize,
+        k: f64,
+    },
+    /// `B` arbitrary source (also `E`/`G` with `VALUE=`, `TABLE` or
+    /// `POLY`, `F`/`H` with `POLY`): `v(pos,neg) = expr` (`voltage`) or a
+    /// current `expr` from `pos` through the source into `neg`. The
+    /// expression reads `Expr::Input(k)`, which is `inputs[k]`.
+    /// `S` / `W` switch: conductance `GON` or `GOFF` between `pos` and
+    /// `neg`, depending on its control and its state.
+    Switch {
+        ctrl: crate::devices::switch::SwitchCtrl,
+        model: crate::devices::switch::SwitchModel,
+        /// `ON` given on the instance line (initial state for the
+        /// operating point).
+        on: bool,
+    },
+    Behavioral {
+        voltage: bool,
+        expr: crate::expr::Expr,
+        inputs: Vec<BInput>,
+    },
+    /// One port of a lossless transmission line `T` (ngspice's `tra`):
+    /// a voltage source from the port's internal node `pos` to its `neg`
+    /// node, whose value is the wave arriving from the other port,
+    /// `v(cp, cn) + z0 i(partner)` delayed by `td`. `cp`/`cn` are the other
+    /// port's terminals and `partner` the element of the other port. The
+    /// line's `z0` resistors from each terminal to its internal node are
+    /// separate elements.
+    TLine {
+        cp: NodeId,
+        cn: NodeId,
+        partner: usize,
+        z0: f64,
+        td: f64,
+        /// With UIC: the incoming wave at t = 0, from the line's `IC=`.
+        uic: f64,
+        /// Breakpoint tolerances (`RELTOL=`, `ABSTOL=`, default 1 each).
+        reltol: f64,
+        abstol: f64,
+    },
+}
+
+/// A quantity a behavioural source's expression reads.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BInput {
+    /// Voltage of a node (0 for ground).
+    Node(NodeId),
+    /// Branch current of the element at this index.
+    Branch(usize),
+    /// Simulation time (0 outside `.tran`).
+    Time,
+}
+
+impl ElementKind {
+    /// Whether the element adds a branch-current unknown to the MNA system.
+    pub fn has_branch(&self) -> bool {
+        matches!(
+            self,
+            ElementKind::VoltageSource { .. }
+                | ElementKind::Inductor { .. }
+                | ElementKind::Vcvs { .. }
+                | ElementKind::Ccvs { .. }
+                | ElementKind::Behavioral { voltage: true, .. }
+                | ElementKind::TLine { .. }
+        )
+    }
+}
+
+/// The `AC MAG [PHASE]` part of a source: the phasor applied in `.ac`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AcPhasor {
+    pub mag: f64,
+    /// Phase in degrees.
+    pub phase: f64,
+}
+
+impl AcPhasor {
+    pub fn value(self) -> Complex {
+        Complex::from_polar_deg(self.mag, self.phase)
+    }
 }
 
 /// A two-terminal element. For sources, `pos`/`neg` follow SPICE: a current
@@ -219,9 +349,68 @@ pub struct Element {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
+    /// Trapezoidal rule (`method=trap`, the default), order 1 or 2.
     Trapezoidal,
-    /// Backward Euler (Gear order 1).
+    /// Gear / backward differentiation formulas (`method=gear`), order 1 up
+    /// to `maxord` (at most 6).
+    Gear,
+    /// Backward Euler only (`method=euler`), i.e. Gear of order 1.
     BackwardEuler,
+}
+
+/// Simulator settings from `.options`, with ngspice's defaults.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SimOptions {
+    /// Relative tolerance for Newton convergence and truncation error.
+    pub reltol: f64,
+    /// Absolute current tolerance (A).
+    pub abstol: f64,
+    /// Absolute voltage tolerance (V).
+    pub vntol: f64,
+    /// Absolute charge tolerance (C) for truncation error.
+    pub chgtol: f64,
+    /// How far the truncation error estimate is trusted (ngspice's TRTOL):
+    /// larger values allow larger steps.
+    pub trtol: f64,
+    /// Newton iterations per transient time point (ITL4) before the step is
+    /// cut by 8.
+    pub itl4: usize,
+    /// Highest integration order: 1 keeps backward Euler, 2 (the default)
+    /// allows trapezoidal or Gear-2, and Gear goes up to 6.
+    pub maxord: usize,
+    /// Trapezoidal blend factor (ngspice's XMU): 0.5 is the plain
+    /// trapezoidal rule, smaller values add backward-Euler damping.
+    pub xmu: f64,
+    /// Interpolate `.tran` output onto the TSTEP grid instead of reporting
+    /// every accepted time point.
+    pub interp: bool,
+    /// Linear solver for the MNA equations: sparse LU (the default) or the
+    /// original dense LU (`.options dense`).
+    pub solver: crate::linalg::Solver,
+    /// Circuit temperature (`.temp`, `.options temp=`) and the nominal
+    /// temperature model cards are measured at (`.options tnom=`), both in
+    /// kelvin.
+    pub temp: f64,
+    pub tnom: f64,
+}
+
+impl Default for SimOptions {
+    fn default() -> Self {
+        SimOptions {
+            reltol: 1e-3,
+            abstol: 1e-12,
+            vntol: 1e-6,
+            chgtol: 1e-14,
+            trtol: 7.0,
+            itl4: 10,
+            maxord: 2,
+            xmu: 0.5,
+            interp: false,
+            solver: crate::linalg::Solver::Sparse,
+            temp: crate::devices::TNOM,
+            tnom: crate::devices::TNOM,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -268,6 +457,131 @@ pub struct DcSpec {
     pub outer: Option<DcSweep>,
 }
 
+/// Frequency spacing of an `.ac` sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcVariation {
+    /// `DEC`: points per decade.
+    Dec,
+    /// `OCT`: points per octave.
+    Oct,
+    /// `LIN`: total number of points.
+    Lin,
+}
+
+/// `.ac DEC|OCT|LIN N FSTART FSTOP`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcSpec {
+    pub variation: AcVariation,
+    pub points: usize,
+    pub fstart: f64,
+    pub fstop: f64,
+}
+
+impl AcSpec {
+    /// The analysis frequencies, computed the way ngspice does so that the
+    /// points agree to rounding: a geometric (or arithmetic) progression from
+    /// FSTART that stops once past FSTOP, with a tolerance of RELTOL times one
+    /// step. For `DEC` sweeps of at least a decade the ratio is adjusted so
+    /// that the last point lands on FSTOP; `OCT` sweeps keep the exact
+    /// `2^(1/N)` ratio and may end short of FSTOP. This follows ngspice 43
+    /// and later; ngspice 42 also stretches `DEC` sweeps shorter than a
+    /// decade. One deliberate difference: ngspice gives a single point for
+    /// `LIN 2`, here it gives FSTART and FSTOP.
+    pub fn frequencies(&self) -> Vec<f64> {
+        const RELTOL: f64 = 1e-3;
+        let n = self.points as f64;
+        let (start, stop) = (self.fstart, self.fstop);
+        let mut out = Vec::new();
+        match self.variation {
+            AcVariation::Dec | AcVariation::Oct => {
+                let delta = if start == stop {
+                    1.0
+                } else if self.variation == AcVariation::Oct {
+                    (2f64.ln() / n).exp()
+                } else if stop / 10.0 < start {
+                    (10f64.ln() / n).exp()
+                } else {
+                    let steps = ((stop / start).log10().abs() * n).floor();
+                    ((stop / start).ln() / steps).exp()
+                };
+                let tol = delta * stop * RELTOL;
+                let mut f = start;
+                while f <= stop + tol {
+                    out.push(f);
+                    if delta == 1.0 {
+                        break;
+                    }
+                    f *= delta;
+                }
+            }
+            AcVariation::Lin => {
+                let delta = if self.points > 1 {
+                    (stop - start) / (n - 1.0)
+                } else {
+                    0.0
+                };
+                let tol = delta * RELTOL;
+                let mut f = start;
+                while f <= stop + tol {
+                    out.push(f);
+                    if delta == 0.0 {
+                        break;
+                    }
+                    f += delta;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A circuit quantity named in `.noise`, `.tf` or `.four`: a node voltage
+/// `v(a)` / `v(a,b)` or the current `i(vx)` through a voltage source.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OutputVar {
+    Voltage { pos: String, neg: Option<String> },
+    Current { source: String },
+}
+
+impl OutputVar {
+    /// Name as SPICE writes it, e.g. `v(out)`, `v(out,ref)` or `i(vx)`.
+    pub fn name(&self) -> String {
+        match self {
+            OutputVar::Voltage { pos, neg: None } => format!("v({})", pos),
+            OutputVar::Voltage { pos, neg: Some(n) } => format!("v({},{})", pos, n),
+            OutputVar::Current { source } => format!("i({})", source),
+        }
+    }
+}
+
+/// `.noise v(out[,ref]) src DEC|OCT|LIN N FSTART FSTOP [PTS_PER_SUMMARY]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoiseSpec {
+    /// Output node and optional reference node.
+    pub output: String,
+    pub reference: Option<String>,
+    /// Independent V or I source the noise is referred to.
+    pub input: String,
+    pub sweep: AcSpec,
+    /// When given, the per-element contributions are reported too.
+    pub points_per_summary: Option<usize>,
+}
+
+/// `.tf OUTVAR INSRC`: DC small-signal gain and input / output resistance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TfSpec {
+    pub output: OutputVar,
+    pub input: String,
+}
+
+/// `.four FREQ OV1 [OV2 ...]`: Fourier analysis of `.tran` outputs over
+/// the last period of the fundamental `freq`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FourSpec {
+    pub freq: f64,
+    pub outputs: Vec<OutputVar>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Circuit {
     pub title: String,
@@ -275,16 +589,67 @@ pub struct Circuit {
     pub node_names: Vec<String>,
     pub node_index: HashMap<String, NodeId>,
     pub elements: Vec<Element>,
+    /// Nonlinear devices (`D`, `Q`, `M`), solved with Newton-Raphson.
+    pub devices: Vec<crate::devices::Device>,
     pub tran: Option<TranSpec>,
     /// `.dc` sweep, if requested.
     pub dc: Option<DcSpec>,
+    /// `.ac` sweep, if requested.
+    pub ac: Option<AcSpec>,
     /// `.op` was requested.
     pub op: bool,
+    /// `.noise` analysis, if requested.
+    pub noise: Option<NoiseSpec>,
+    /// `.tf` analysis, if requested.
+    pub tf: Option<TfSpec>,
+    /// `.four` lines, applied to the `.tran` result.
+    pub four: Vec<FourSpec>,
     /// Initial node voltages from `.ic V(node)=value`.
     pub initial_conditions: Vec<(NodeId, f64)>,
     pub method: Method,
+    /// Tolerances and limits from `.options`.
+    pub options: SimOptions,
     /// Non-fatal parser diagnostics (ignored directives and so on).
     pub warnings: Vec<String>,
+    /// Resistors whose value depends on temperature.
+    pub resistor_temps: Vec<ResistorTemp>,
+}
+
+/// Temperature dependence of one resistor (`TC1=`, `TC2=`, `TCE=`,
+/// `TEMP=`, `DTEMP=`, or a device's series resistance with its model's
+/// coefficients): `R(T) = R * (1 + TC1 dT + TC2 dT^2)`, or
+/// `R * 1.01^(TCE dT)`, with `dT = T - TNOM` (ngspice's `restemp.c`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResistorTemp {
+    /// Index into [`Circuit::elements`].
+    pub element: usize,
+    /// Resistance at the nominal temperature.
+    pub r: f64,
+    pub tc1: f64,
+    pub tc2: f64,
+    pub tce: Option<f64>,
+    /// Instance `TEMP=` (Celsius) and `DTEMP=`.
+    pub temp: Option<f64>,
+    pub dtemp: f64,
+    /// Nominal temperature (K) of a device model's card, if it has one.
+    pub tnom: Option<f64>,
+}
+
+impl ResistorTemp {
+    /// Temperature (K) of the resistor in a circuit at `circuit` K.
+    pub fn temperature(&self, circuit: f64) -> f64 {
+        crate::devices::temp::instance_temp(circuit, self.temp, self.dtemp)
+    }
+
+    /// Resistance at circuit temperature `temp` and nominal `tnom` (K).
+    pub fn at(&self, temp: f64, tnom: f64) -> f64 {
+        let dt = self.temperature(temp) - self.tnom.unwrap_or(tnom);
+        let factor = match self.tce {
+            Some(tce) => 1.01f64.powf(tce * dt),
+            None => (self.tc2 * dt + self.tc1) * dt + 1.0,
+        };
+        self.r * factor
+    }
 }
 
 impl Default for Circuit {
@@ -296,17 +661,106 @@ impl Default for Circuit {
             node_names: vec!["0".to_string()],
             node_index,
             elements: Vec::new(),
+            devices: Vec::new(),
             tran: None,
             dc: None,
+            ac: None,
             op: false,
+            noise: None,
+            tf: None,
+            four: Vec::new(),
             initial_conditions: Vec::new(),
             method: Method::Trapezoidal,
+            options: SimOptions::default(),
             warnings: Vec::new(),
+            resistor_temps: Vec::new(),
         }
     }
 }
 
 impl Circuit {
+    /// Set the circuit temperature (K) and re-derive every device and
+    /// temperature-dependent resistor for it (and `options.tnom`).
+    pub fn set_temperature(&mut self, temp: f64) -> Result<(), String> {
+        self.options.temp = temp;
+        let tnom = self.options.tnom;
+        for d in &mut self.devices {
+            d.set_temperature(temp, tnom)?;
+        }
+        for rt in &self.resistor_temps {
+            let r = rt.at(temp, tnom);
+            if let ElementKind::Resistor { r: v } = &mut self.elements[rt.element].kind {
+                *v = r;
+            }
+        }
+        Ok(())
+    }
+
+    /// Temperature (K) of element `idx` (a resistor's own `TEMP`/`DTEMP`,
+    /// else the circuit's), as its thermal noise sees it.
+    pub fn element_temperature(&self, idx: usize) -> f64 {
+        self.resistor_temps
+            .iter()
+            .find(|rt| rt.element == idx)
+            .map_or(self.options.temp, |rt| rt.temperature(self.options.temp))
+    }
+
+    /// The circuit as the DC analyses see it: a source with both a `DC`
+    /// value and a waveform takes its `DC` value (ngspice's `MODEDCOP`).
+    pub fn dc_view(&self) -> std::borrow::Cow<'_, Circuit> {
+        let has = self.elements.iter().any(|e| {
+            matches!(
+                e.kind,
+                ElementKind::VoltageSource { dc: Some(_), .. }
+                    | ElementKind::CurrentSource { dc: Some(_), .. }
+            )
+        });
+        if !has {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut c = self.clone();
+        for e in &mut c.elements {
+            if let ElementKind::VoltageSource { wave, dc, .. }
+            | ElementKind::CurrentSource { wave, dc, .. } = &mut e.kind
+            {
+                if let Some(v) = dc.take() {
+                    *wave = Waveform::Dc(v);
+                }
+            }
+        }
+        std::borrow::Cow::Owned(c)
+    }
+
+    /// Whether solving needs Newton-Raphson (semiconductor devices or
+    /// behavioural sources).
+    pub fn is_nonlinear(&self) -> bool {
+        !self.devices.is_empty()
+            || self.elements.iter().any(|e| {
+                matches!(
+                    e.kind,
+                    ElementKind::Behavioral { .. } | ElementKind::Switch { .. }
+                )
+            })
+    }
+
+    /// Mutual inductances coupling each element: for inductor `i`,
+    /// `(j, M)` for every inductor `j` coupled to it.
+    pub fn couplings(&self) -> Vec<Vec<(usize, f64)>> {
+        let mut out = vec![Vec::new(); self.elements.len()];
+        for e in &self.elements {
+            if let ElementKind::Mutual { l1, l2, k } = e.kind {
+                let l = |i: usize| match self.elements[i].kind {
+                    ElementKind::Inductor { l, .. } => l,
+                    _ => 0.0,
+                };
+                let m = k * (l(l1) * l(l2)).sqrt();
+                out[l1].push((l2, m));
+                out[l2].push((l1, m));
+            }
+        }
+        out
+    }
+
     /// Look up a node by name, creating it if needed. `0` and `gnd` are ground.
     pub fn node(&mut self, name: &str) -> NodeId {
         let name = if name == "gnd" { "0" } else { name };
@@ -317,6 +771,13 @@ impl Circuit {
         self.node_names.push(name.to_string());
         self.node_index.insert(name.to_string(), id);
         id
+    }
+
+    /// Whether node `n` is internal to a device (series-resistance nodes,
+    /// named `device#role` as in ngspice). Like ngspice, analyses do not
+    /// output internal nodes.
+    pub fn is_internal(&self, n: NodeId) -> bool {
+        self.node_names[n].contains('#')
     }
 
     pub fn num_nodes(&self) -> usize {
@@ -360,6 +821,39 @@ mod tests {
         assert_eq!(sweep(2.0, 0.0, -1.0), vec![2.0, 1.0, 0.0]);
         assert_eq!(sweep(2.0, 0.0, 1.0), vec![2.0, 1.0, 0.0]);
         assert_eq!(sweep(5.0, 5.0, 1.0), vec![5.0]);
+    }
+
+    fn ac(variation: AcVariation, points: usize, fstart: f64, fstop: f64) -> Vec<f64> {
+        AcSpec {
+            variation,
+            points,
+            fstart,
+            fstop,
+        }
+        .frequencies()
+    }
+
+    #[test]
+    fn ac_frequencies() {
+        let f = ac(AcVariation::Dec, 10, 1.0, 1e3);
+        assert_eq!(f.len(), 31);
+        assert!((f[10] - 10.0).abs() < 1e-12 && (f[30] - 1e3).abs() < 1e-9);
+        // Ratio stretched so the last point is FSTOP (as ngspice 42).
+        let f = ac(AcVariation::Dec, 3, 1.0, 500.0);
+        assert_eq!(f.len(), 9);
+        assert!((f[8] - 500.0).abs() < 1e-9);
+        // Less than a decade: plain 10^(1/N) ratio.
+        assert_eq!(ac(AcVariation::Dec, 10, 1.0, 5.0).len(), 7);
+        let f = ac(AcVariation::Oct, 2, 1.0, 10.0);
+        assert_eq!(f.len(), 7);
+        assert!((f[6] - 8.0).abs() < 1e-12);
+        assert_eq!(
+            ac(AcVariation::Lin, 5, 0.0, 100.0),
+            [0.0, 25.0, 50.0, 75.0, 100.0]
+        );
+        assert_eq!(ac(AcVariation::Lin, 2, 1.0, 2.0), [1.0, 2.0]);
+        assert_eq!(ac(AcVariation::Lin, 1, 10.0, 10.0), [10.0]);
+        assert_eq!(ac(AcVariation::Dec, 5, 7.0, 7.0), [7.0]);
     }
 
     #[test]

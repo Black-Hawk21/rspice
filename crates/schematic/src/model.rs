@@ -287,7 +287,140 @@ pub enum Device {
     },
     /// Ties its single pin to node `0`.
     Ground,
+    /// Pins: anode, cathode.
+    Diode {
+        model: Model,
+    },
+    /// Pins: collector, base, emitter.
+    Bjt {
+        #[serde(default)]
+        pnp: bool,
+        model: Model,
+    },
+    /// Pins: drain, gate, source, bulk.
+    Mosfet {
+        #[serde(default)]
+        pmos: bool,
+        w: String,
+        l: String,
+        model: Model,
+    },
 }
+
+/// A `.model` card: its name and `PARAM=VALUE` pairs as typed. Parts that
+/// name the same model must give it the same parameters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Model {
+    pub name: String,
+    #[serde(default)]
+    pub params: Vec<(String, String)>,
+}
+
+impl Model {
+    fn new(name: &str, params: &[(&str, &str)]) -> Model {
+        Model {
+            name: name.into(),
+            params: params
+                .iter()
+                .map(|&(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    /// The editor's starting model for each device kind.
+    pub fn default_diode() -> Model {
+        Model::new(
+            "dmod",
+            &[("IS", "1e-14"), ("N", "1"), ("CJO", "2p"), ("TT", "5n")],
+        )
+    }
+
+    pub fn default_bjt(pnp: bool) -> Model {
+        if pnp {
+            Model::new("qpnp", &[("IS", "1e-15"), ("BF", "100"), ("VAF", "100")])
+        } else {
+            Model::new("qnpn", &[("IS", "1e-15"), ("BF", "100"), ("VAF", "100")])
+        }
+    }
+
+    /// A BSIM3v3.3 (LEVEL=49) starting model for a 0.35 um process.
+    pub fn default_bsim3(pmos: bool) -> Model {
+        if pmos {
+            Model::new(
+                "pbsim3",
+                &[
+                    ("LEVEL", "49"),
+                    ("VERSION", "3.3"),
+                    ("TOX", "7.6n"),
+                    ("VTH0", "-0.62"),
+                    ("U0", "130"),
+                    ("CGSO", "0.28n"),
+                    ("CGDO", "0.28n"),
+                    ("CJ", "1.1m"),
+                ],
+            )
+        } else {
+            Model::new(
+                "nbsim3",
+                &[
+                    ("LEVEL", "49"),
+                    ("VERSION", "3.3"),
+                    ("TOX", "7.6n"),
+                    ("VTH0", "0.52"),
+                    ("U0", "420"),
+                    ("CGSO", "0.25n"),
+                    ("CGDO", "0.25n"),
+                    ("CJ", "0.9m"),
+                ],
+            )
+        }
+    }
+
+    /// Whether the card selects BSIM3 (LEVEL 8 or 49).
+    pub fn is_bsim3(&self) -> bool {
+        self.params.iter().any(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("level")
+                && matches!(v.trim().parse::<f64>(), Ok(l) if l == 8.0 || l == 49.0)
+        })
+    }
+
+    pub fn default_mos(pmos: bool) -> Model {
+        if pmos {
+            Model::new(
+                "pmos1",
+                &[("VTO", "-0.8"), ("KP", "50u"), ("LAMBDA", "0.05")],
+            )
+        } else {
+            Model::new(
+                "nmos1",
+                &[("VTO", "0.7"), ("KP", "110u"), ("LAMBDA", "0.04")],
+            )
+        }
+    }
+}
+
+/// Commonly used `.model` parameters, offered by the editor.
+pub const DIODE_PARAMS: &[&str] = &[
+    "IS", "N", "RS", "CJO", "VJ", "M", "TT", "BV", "IBV", "FC", "KF", "AF",
+];
+pub const BJT_PARAMS: &[&str] = &[
+    "IS", "BF", "BR", "NF", "NR", "VAF", "VAR", "IKF", "IKR", "ISE", "NE", "ISC", "NC", "RB",
+    "RBM", "IRB", "RC", "RE", "CJE", "VJE", "MJE", "CJC", "VJC", "MJC", "XCJC", "TF", "XTF", "VTF",
+    "ITF", "TR", "FC", "KF", "AF",
+];
+/// BSIM3 (LEVEL=49) parameters offered for MOSFETs whose model is BSIM3.
+pub const BSIM3_PARAMS: &[&str] = &[
+    "VERSION", "TOX", "NCH", "XJ", "VTH0", "K1", "K2", "K3", "DVT0", "DVT1", "DVT2", "U0", "UA",
+    "UB", "UC", "VSAT", "A0", "AGS", "A1", "A2", "KETA", "RDSW", "PRWG", "PRWB", "WR", "LINT",
+    "WINT", "DWG", "DWB", "VOFF", "NFACTOR", "CIT", "CDSC", "ETA0", "ETAB", "DSUB", "PCLM",
+    "PDIBLC1", "PDIBLC2", "DROUT", "PSCBE1", "PSCBE2", "PVAG", "DELTA", "ALPHA0", "BETA0", "NGATE",
+    "RSH", "MOBMOD", "CAPMOD", "XPART", "CGSO", "CGDO", "CGBO", "CJ", "MJ", "PB", "CJSW", "MJSW",
+    "PBSW", "JS", "TNOM", "KT1", "UTE", "NOIMOD", "KF", "AF",
+];
+pub const MOS_PARAMS: &[&str] = &[
+    "VTO", "KP", "GAMMA", "PHI", "LAMBDA", "TOX", "UO", "LD", "CGSO", "CGDO", "CGBO", "CBD", "CBS",
+    "CJ", "MJ", "CJSW", "MJSW", "PB", "IS", "JS", "FC",
+];
 
 impl Device {
     /// Default device for a SPICE element letter (`r c l v i`) or `g` for ground.
@@ -309,8 +442,64 @@ impl Device {
                 source: Source::dc("1m"),
             },
             'g' => Device::Ground,
+            'd' => Device::Diode {
+                model: Model::default_diode(),
+            },
+            'q' | 'p' => Device::Bjt {
+                pnp: letter == 'p',
+                model: Model::default_bjt(letter == 'p'),
+            },
+            'n' | 'm' => Device::Mosfet {
+                pmos: letter == 'm',
+                w: "10u".into(),
+                l: "1u".into(),
+                model: Model::default_mos(letter == 'm'),
+            },
             _ => return None,
         })
+    }
+
+    /// The device's `.model` card, if it has one.
+    pub fn model(&self) -> Option<&Model> {
+        match self {
+            Device::Diode { model } | Device::Bjt { model, .. } | Device::Mosfet { model, .. } => {
+                Some(model)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn model_mut(&mut self) -> Option<&mut Model> {
+        match self {
+            Device::Diode { model } | Device::Bjt { model, .. } | Device::Mosfet { model, .. } => {
+                Some(model)
+            }
+            _ => None,
+        }
+    }
+
+    /// SPICE model type keyword (`D`, `NPN`, `PNP`, `NMOS`, `PMOS`).
+    pub fn model_type(&self) -> Option<&'static str> {
+        Some(match self {
+            Device::Diode { .. } => "D",
+            Device::Bjt { pnp: false, .. } => "NPN",
+            Device::Bjt { pnp: true, .. } => "PNP",
+            Device::Mosfet { pmos: false, .. } => "NMOS",
+            Device::Mosfet { pmos: true, .. } => "PMOS",
+            _ => return None,
+        })
+    }
+
+    /// Names of the pins, in netlist order.
+    pub fn pin_names(&self) -> &'static [&'static str] {
+        match self {
+            Device::Ground => &["gnd"],
+            Device::Vsource { .. } => &["+", "-"],
+            Device::Diode { .. } => &["anode", "cathode"],
+            Device::Bjt { .. } => &["collector", "base", "emitter"],
+            Device::Mosfet { .. } => &["drain", "gate", "source", "bulk"],
+            _ => &["1", "2"],
+        }
     }
 
     /// SPICE element letter, or `None` for ground.
@@ -321,6 +510,9 @@ impl Device {
             Device::Inductor { .. } => Some('L'),
             Device::Vsource { .. } => Some('V'),
             Device::Isource { .. } => Some('I'),
+            Device::Diode { .. } => Some('D'),
+            Device::Bjt { .. } => Some('Q'),
+            Device::Mosfet { .. } => Some('M'),
             Device::Ground => None,
         }
     }
@@ -333,6 +525,11 @@ impl Device {
             Device::Vsource { .. } => "Voltage source",
             Device::Isource { .. } => "Current source",
             Device::Ground => "Ground",
+            Device::Diode { .. } => "Diode",
+            Device::Bjt { pnp: false, .. } => "NPN transistor",
+            Device::Bjt { pnp: true, .. } => "PNP transistor",
+            Device::Mosfet { pmos: false, .. } => "NMOS transistor",
+            Device::Mosfet { pmos: true, .. } => "PMOS transistor",
         }
     }
 
@@ -340,8 +537,20 @@ impl Device {
     pub fn local_pins(&self) -> &'static [Pt] {
         const TWO: [Pt; 2] = [Pt::new(0, -HALF_LEN), Pt::new(0, HALF_LEN)];
         const ONE: [Pt; 1] = [Pt::new(0, 0)];
+        // Collector / drain on top, emitter / source below, base / gate to
+        // the left, bulk to the right.
+        // PNP and PMOS are drawn the other way up (emitter / source on top),
+        // as is conventional, so pins keep their netlist order.
+        const NPN: [Pt; 3] = [Pt::new(0, -2), Pt::new(-2, 0), Pt::new(0, 2)];
+        const PNP: [Pt; 3] = [Pt::new(0, 2), Pt::new(-2, 0), Pt::new(0, -2)];
+        const NMOS: [Pt; 4] = [Pt::new(0, -2), Pt::new(-2, 0), Pt::new(0, 2), Pt::new(1, 0)];
+        const PMOS: [Pt; 4] = [Pt::new(0, 2), Pt::new(-2, 0), Pt::new(0, -2), Pt::new(1, 0)];
         match self {
             Device::Ground => &ONE,
+            Device::Bjt { pnp: false, .. } => &NPN,
+            Device::Bjt { pnp: true, .. } => &PNP,
+            Device::Mosfet { pmos: false, .. } => &NMOS,
+            Device::Mosfet { pmos: true, .. } => &PMOS,
             _ => &TWO,
         }
     }
@@ -419,13 +628,44 @@ pub struct Label {
     pub name: String,
 }
 
-/// Transient analysis settings, emitted as `.tran TSTEP TSTOP [UIC]`.
+/// Integration method of the transient analysis (`.options method=`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IntegrationMethod {
+    /// Trapezoidal rule, the SPICE default.
+    #[default]
+    Trap,
+    /// Gear (backward differentiation) up to order [`TranSettings::maxord`].
+    Gear,
+}
+
+/// Transient analysis settings, emitted as `.tran TSTEP TSTOP [0 TMAX]
+/// [UIC]`, preceded by `.options method=gear maxord=N reltol=X` when any
+/// of those differs from the default.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TranSettings {
     pub tstep: String,
     pub tstop: String,
     #[serde(default)]
     pub uic: bool,
+    /// Largest time step (TMAX); empty for the simulator's default (the
+    /// smaller of TSTEP and TSTOP / 50).
+    #[serde(default)]
+    pub tmax: String,
+    #[serde(default)]
+    pub method: IntegrationMethod,
+    /// Highest Gear order, 1 to 6 (2 is the default and what ngspice uses);
+    /// ignored for trapezoidal.
+    #[serde(default = "default_maxord")]
+    pub maxord: u32,
+    /// Relative tolerance (RELTOL) of the time-step control and Newton
+    /// iterations; empty for the default 1e-3.
+    #[serde(default)]
+    pub reltol: String,
+}
+
+fn default_maxord() -> u32 {
+    2
 }
 
 impl Default for TranSettings {
@@ -434,6 +674,10 @@ impl Default for TranSettings {
             tstep: "10u".into(),
             tstop: "10m".into(),
             uic: false,
+            tmax: String::new(),
+            method: IntegrationMethod::Trap,
+            maxord: default_maxord(),
+            reltol: String::new(),
         }
     }
 }

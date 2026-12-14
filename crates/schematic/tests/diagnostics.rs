@@ -179,3 +179,89 @@ fn diagnostics_point_at_the_culprit() {
         .iter()
         .any(|d| d.subject == Subject::Component(3) && d.severity == Severity::Error));
 }
+
+#[test]
+fn transistor_models_and_pins() {
+    let mut s = base();
+    let q = s.add(Device::default_for('q').unwrap(), p(20, 0), 0);
+    let w = messages(&s, Severity::Warning);
+    assert!(has(&w, "pin base of Q1 is not connected"), "{:?}", w);
+
+    // Two parts naming one model must agree on it.
+    let q2 = s.add(Device::default_for('q').unwrap(), p(30, 0), 0);
+    assert!(
+        export(&s)
+            .netlist
+            .unwrap()
+            .matches(".model qnpn NPN")
+            .count()
+            == 1
+    );
+    if let Some(m) = s.components[q2].device.model_mut() {
+        m.params[1].1 = "50".into();
+    }
+    assert!(has(
+        &messages(&s, Severity::Error),
+        "different type or parameters"
+    ));
+    s.components[q2].device.model_mut().unwrap().name = "qslow".into();
+    assert!(messages(&s, Severity::Error).is_empty());
+
+    // Bad model names, parameter names and values, MOSFET geometry.
+    s.components[q].device.model_mut().unwrap().name = "q npn".into();
+    assert!(has(&messages(&s, Severity::Error), "model name"));
+    s.components[q].device.model_mut().unwrap().name = "qnpn".into();
+    s.components[q]
+        .device
+        .model_mut()
+        .unwrap()
+        .params
+        .push(("B F".into(), "1".into()));
+    assert!(has(&messages(&s, Severity::Error), "parameter name"));
+    s.components[q].device.model_mut().unwrap().params.pop();
+    s.components[q]
+        .device
+        .model_mut()
+        .unwrap()
+        .params
+        .push(("bf".into(), "2".into()));
+    assert!(has(&messages(&s, Severity::Error), "given twice"));
+    s.components[q].device.model_mut().unwrap().params.pop();
+
+    let m = s.add(Device::default_for('n').unwrap(), p(40, 0), 0);
+    if let Device::Mosfet { l, .. } = &mut s.components[m].device {
+        *l = "0".into();
+    }
+    assert!(has(&messages(&s, Severity::Error), "L must be positive"));
+}
+
+#[test]
+fn transient_settings_are_checked() {
+    use rspice_schematic::IntegrationMethod;
+    let mut s = base();
+    s.tran.tmax = "fast".into();
+    assert!(has(
+        &messages(&s, Severity::Error),
+        "max step 'fast' is not a number"
+    ));
+    s.tran.tmax = "-1u".into();
+    assert!(has(
+        &messages(&s, Severity::Error),
+        "max step must be positive"
+    ));
+    s.tran.tmax = "1u".into();
+    s.tran.reltol = "0".into();
+    assert!(has(
+        &messages(&s, Severity::Error),
+        "relative tolerance must be positive"
+    ));
+    s.tran.reltol = "1e-4".into();
+    s.tran.method = IntegrationMethod::Gear;
+    s.tran.maxord = 7;
+    assert!(has(
+        &messages(&s, Severity::Error),
+        "Gear order 7 must be 1 to 6"
+    ));
+    s.tran.maxord = 3;
+    assert!(messages(&s, Severity::Error).is_empty());
+}

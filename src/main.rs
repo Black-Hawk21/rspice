@@ -2,18 +2,28 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: rspice <netlist> [-o output.csv]
+const USAGE: &str =
+    "usage: rspice <netlist> [-o output.csv] [--ac-format mag-phase|re-im] [--stats]
 
-Runs the analyses in a SPICE netlist (.op, .dc, .tran) and writes the results
-as CSV (time or swept value, node voltages v(...), branch currents i(...)) to
-stdout or a file. When the deck has more than one analysis, each gets its own
-file (output-op.csv, output-dc.csv, output-tran.csv) or, on stdout, its own
-block after a '# <analysis>' line.";
+Runs the analyses in a SPICE netlist (.op, .dc, .ac, .tran, .noise, .tf,
+.four) and writes the results as CSV (time, frequency or swept value, node
+voltages v(...), branch currents i(...)) to stdout or a file. .ac results have
+two columns per signal: mag(v(out)) and phase(v(out)) in degrees (the
+default), or re(v(out)) and im(v(out)) with --ac-format re-im. .noise writes
+spectra (noise) and integrated totals (noise-total), .four a harmonic table
+(four) and the THD (four-thd). When the deck has more than one result table,
+each gets its own file (output-op.csv, output-ac.csv, output-noise.csv,
+output-noise-total.csv, ...) or, on stdout, its own block after a
+'# <analysis>' line.
+--stats reports the .tran time-step statistics (accepted steps, steps redone
+for truncation error or Newton failure, highest integration order) on stderr.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut input = None;
     let mut output = None;
+    let mut ac_format = rspice::analysis::AcFormat::MagPhase;
+    let mut stats = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -21,6 +31,12 @@ fn main() -> ExitCode {
                 Some(p) => output = Some(p.clone()),
                 None => return usage_error("-o needs a file name"),
             },
+            "--ac-format" => match it.next().map(String::as_str) {
+                Some("mag-phase") => ac_format = rspice::analysis::AcFormat::MagPhase,
+                Some("re-im") => ac_format = rspice::analysis::AcFormat::ReIm,
+                _ => return usage_error("--ac-format needs mag-phase or re-im"),
+            },
+            "--stats" => stats = true,
             "-h" | "--help" => {
                 println!("{}", USAGE);
                 return ExitCode::SUCCESS;
@@ -37,18 +53,26 @@ fn main() -> ExitCode {
         Ok(t) => t,
         Err(e) => return fail(&format!("cannot read {}: {}", input, e)),
     };
-    let circuit = match rspice::netlist::parse(&text) {
+    let circuit = match rspice::netlist::parse_in(&text, std::path::Path::new(&input).parent()) {
         Ok(c) => c,
         Err(e) => return fail(&format!("{}:{}", input, e)),
     };
     for w in &circuit.warnings {
         eprintln!("warning: {}", w);
     }
-    let results = match rspice::analysis::run_all(&circuit) {
+    let results = match rspice::analysis::run_all_with(&circuit, ac_format) {
         Ok(r) => r,
         Err(e) => return fail(&e.to_string()),
     };
     let multiple = results.len() > 1;
+    if stats && circuit.tran.is_some() {
+        if let Ok((_, s)) = rspice::analysis::tran::transient_with_stats(&circuit) {
+            eprintln!(
+                "tran: {} steps accepted, {} redone for truncation error, {} for Newton failure, highest order {}",
+                s.accepted, s.rejected_lte, s.rejected_newton, s.max_order
+            );
+        }
+    }
 
     let written = match &output {
         Some(path) => results.iter().try_for_each(|(kind, w)| {

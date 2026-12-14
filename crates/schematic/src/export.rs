@@ -11,7 +11,7 @@
 //! Nets are numbered in the order their first pin appears in the component
 //! list, so moving or rotating the whole sheet does not change the netlist.
 
-use crate::model::{Device, Pt, Schematic, Source};
+use crate::model::{Device, IntegrationMethod, Pt, Schematic, Source};
 use crate::value::{is_valid_node_name, parse_spice_number};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -413,22 +413,28 @@ fn check_elements(s: &Schematic, conn: &Connectivity, diags: &mut Vec<Diagnostic
         }
 
         let nets = &conn.component_nets[c];
-        if nets[0] == nets[1] {
+        if nets.iter().all(|&n| n == nets[0]) {
             diags.push(Diagnostic {
                 severity: Severity::Warning,
                 subject: Subject::Component(c),
                 message: format!(
-                    "{} is shorted: both pins are on net '{}'",
+                    "{} is shorted: all its pins are on net '{}'",
                     name, conn.net_names[nets[0]]
                 ),
             });
         } else {
+            let named_pins = comp.device.model().is_some();
             for (k, &n) in nets.iter().enumerate() {
                 if n != 0 && pins_on[n] == 1 {
+                    let pin = if named_pins {
+                        comp.device.pin_names()[k].to_string()
+                    } else {
+                        (k + 1).to_string()
+                    };
                     diags.push(Diagnostic {
                         severity: Severity::Warning,
                         subject: Subject::Component(c),
-                        message: format!("pin {} of {} is not connected to anything", k + 1, name),
+                        message: format!("pin {} of {} is not connected to anything", pin, name),
                     });
                 }
             }
@@ -523,6 +529,88 @@ fn source_text(src: &Source, owner: &str, subject: Subject, diags: &mut Vec<Diag
     }
 }
 
+/// One `.model` card per distinct model name, in order of first use. Parts
+/// sharing a name must agree on its type and parameters.
+fn write_models(s: &Schematic, out: &mut String, diags: &mut Vec<Diagnostic>) {
+    let mut seen: Vec<(String, &'static str, &crate::model::Model, usize)> = Vec::new();
+    for (c, comp) in s.components.iter().enumerate() {
+        let (Some(model), Some(kind)) = (comp.device.model(), comp.device.model_type()) else {
+            continue;
+        };
+        let subject = Subject::Component(c);
+        let owner = comp.name.trim();
+        let name = model.name.trim().to_ascii_lowercase();
+        if !is_valid_node_name(&name) || name.contains(['-', '.']) {
+            diags.push(Diagnostic {
+                severity: Severity::Error,
+                subject,
+                message: format!(
+                    "{}: model name '{}' may only contain letters, digits and '_'",
+                    owner, model.name
+                ),
+            });
+            continue;
+        }
+        let normalized = |m: &crate::model::Model| -> Vec<(String, String)> {
+            m.params
+                .iter()
+                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase()))
+                .collect()
+        };
+        if let Some((_, k0, m0, c0)) = seen.iter().find(|(n, ..)| *n == name) {
+            if *k0 != kind || normalized(m0) != normalized(model) {
+                diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    subject,
+                    message: format!(
+                        "{}: model '{}' is also used by {} with a different type or parameters; rename one of them",
+                        owner,
+                        model.name.trim(),
+                        s.components[*c0].name.trim()
+                    ),
+                });
+            }
+            continue;
+        }
+        seen.push((name.clone(), kind, model, c));
+
+        let mut params = Vec::new();
+        let mut keys = std::collections::HashSet::new();
+        for (k, v) in &model.params {
+            let key = k.trim();
+            if key.is_empty()
+                || !key
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    subject,
+                    message: format!("{}: model parameter name '{}' is not valid", owner, k),
+                });
+                continue;
+            }
+            if !keys.insert(key.to_ascii_lowercase()) {
+                diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    subject,
+                    message: format!("{}: model parameter {} is given twice", owner, key),
+                });
+            }
+            if let Some((t, _)) = checked(
+                v,
+                &format!("model parameter {}", key),
+                owner,
+                subject,
+                diags,
+            ) {
+                params.push(format!("{}={}", key.to_ascii_uppercase(), t));
+            }
+        }
+        writeln!(out, ".model {} {}({})", name, kind, params.join(" ")).unwrap();
+    }
+}
+
 fn write_netlist(s: &Schematic, conn: &Connectivity, diags: &mut Vec<Diagnostic>) -> String {
     let mut out = String::new();
     let title = s.title.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -545,10 +633,11 @@ fn write_netlist(s: &Schematic, conn: &Connectivity, diags: &mut Vec<Diagnostic>
         let subject = Subject::Component(c);
         let name = comp.name.trim();
         let nets = &conn.component_nets[c];
-        let mut line = format!(
-            "{} {} {}",
-            name, conn.net_names[nets[0]], conn.net_names[nets[1]]
-        );
+        let mut line = name.to_string();
+        for &n in nets {
+            line.push(' ');
+            line.push_str(&conn.net_names[n]);
+        }
         let mut nonzero = |text: &str, what: &str, diags: &mut Vec<Diagnostic>| {
             if let Some((t, v)) = checked(text, what, name, subject, diags) {
                 if v == 0.0 {
@@ -580,12 +669,80 @@ fn write_netlist(s: &Schematic, conn: &Connectivity, diags: &mut Vec<Diagnostic>
                 let text = source_text(source, name, subject, diags);
                 write!(line, " {}", text).unwrap();
             }
+            Device::Diode { model } | Device::Bjt { model, .. } => {
+                write!(line, " {}", model.name.trim().to_ascii_lowercase()).unwrap();
+            }
+            Device::Mosfet { model, w, l, .. } => {
+                write!(line, " {}", model.name.trim().to_ascii_lowercase()).unwrap();
+                for (key, text) in [("L", l), ("W", w)] {
+                    if let Some((t, v)) = checked(text, key, name, subject, diags) {
+                        if v <= 0.0 {
+                            diags.push(Diagnostic {
+                                severity: Severity::Error,
+                                subject,
+                                message: format!("{}: {} must be positive", name, key),
+                            });
+                        }
+                        write!(line, " {}={}", key, t).unwrap();
+                    }
+                }
+            }
             Device::Ground => unreachable!(),
         }
         writeln!(out, "{}", line).unwrap();
     }
+    write_models(s, &mut out, diags);
 
     let tran = &s.tran;
+    let mut options = Vec::new();
+    if tran.method == IntegrationMethod::Gear {
+        options.push("method=gear".to_string());
+        if !(1..=6).contains(&tran.maxord) {
+            diags.push(Diagnostic {
+                severity: Severity::Error,
+                subject: Subject::Sheet,
+                message: format!(".tran: Gear order {} must be 1 to 6", tran.maxord),
+            });
+        } else if tran.maxord != 2 {
+            options.push(format!("maxord={}", tran.maxord));
+        }
+    }
+    if !tran.reltol.trim().is_empty() {
+        if let Some((t, v)) = checked(
+            &tran.reltol,
+            "relative tolerance",
+            ".tran",
+            Subject::Sheet,
+            diags,
+        ) {
+            if v <= 0.0 {
+                diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    subject: Subject::Sheet,
+                    message: ".tran: relative tolerance must be positive".into(),
+                });
+            }
+            options.push(format!("reltol={}", t));
+        }
+    }
+    if !options.is_empty() {
+        writeln!(out, ".options {}", options.join(" ")).unwrap();
+    }
+    let tmax = if tran.tmax.trim().is_empty() {
+        None
+    } else {
+        let m = checked(&tran.tmax, "max step", ".tran", Subject::Sheet, diags);
+        if let Some((_, v)) = m {
+            if v <= 0.0 {
+                diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    subject: Subject::Sheet,
+                    message: ".tran: max step must be positive".into(),
+                });
+            }
+        }
+        m
+    };
     let step = checked(&tran.tstep, "time step", ".tran", Subject::Sheet, diags);
     let stop = checked(&tran.tstop, "stop time", ".tran", Subject::Sheet, diags);
     if let (Some((ts, tv)), Some((ps, pv))) = (step, stop) {
@@ -597,6 +754,9 @@ fn write_netlist(s: &Schematic, conn: &Connectivity, diags: &mut Vec<Diagnostic>
             });
         }
         write!(out, ".tran {} {}", ts, ps).unwrap();
+        if let Some((m, _)) = tmax {
+            write!(out, " 0 {}", m).unwrap();
+        }
         if tran.uic {
             out.push_str(" UIC");
         }

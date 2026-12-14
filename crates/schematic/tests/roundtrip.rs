@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use rspice::analysis::Waveforms;
 use rspice::circuit::{Circuit, ElementKind, Waveform};
-use rspice_schematic::{export, Device, Pt, Schematic, Source};
+use rspice_schematic::{export, Device, Model, Pt, Schematic, Source};
 use std::path::PathBuf;
 
 fn root() -> PathBuf {
@@ -113,7 +113,7 @@ fn parsed_source(src: Source) -> Waveform {
     s.wire(p(4, 2), p(0, 2));
     let c = parse(&netlist(&s));
     match &c.elements[0].kind {
-        ElementKind::VoltageSource { wave } => wave.clone(),
+        ElementKind::VoltageSource { wave, .. } => wave.clone(),
         k => panic!("{:?}", k),
     }
 }
@@ -319,47 +319,56 @@ fn random_circuits_keep_their_topology() {
         }
         let mut expected = Vec::new();
         for e in 0..num_elems {
-            // The first element is grounded so the circuit always is.
-            let a = if e == 0 {
-                0
-            } else {
-                rng.below(num_nodes as u64) as usize
-            };
-            let b = (a + 1 + rng.below(num_nodes as u64 - 1) as usize) % num_nodes;
-            let letter = ['r', 'c', 'l', 'v', 'i'][rng.below(5) as usize];
+            let letter = ['r', 'c', 'l', 'v', 'i', 'd', 'q', 'p', 'n', 'm'][rng.below(10) as usize];
             let device = Device::default_for(letter).unwrap();
             let x = 10 * e as i32;
             let rot = rng.below(4) as u8;
             let idx = s.add(device, p(x, 0), rot);
             let pins = s.components[idx].pins();
-            // Vertical symbols: top pin goes up, bottom pin down. Horizontal:
-            // left pin down, right pin up. Never across the symbol itself.
-            let (upper, lower) = if pins[0].x == pins[1].x {
-                if pins[0].y < pins[1].y {
-                    (0, 1)
-                } else {
-                    (1, 0)
+            // A node per pin, at least two different ones; the first
+            // element is grounded so the circuit always is.
+            let nodes: Vec<usize> = loop {
+                let mut n: Vec<usize> = (0..pins.len())
+                    .map(|_| rng.below(num_nodes as u64) as usize)
+                    .collect();
+                if e == 0 {
+                    n[0] = 0;
                 }
-            } else if pins[0].x > pins[1].x {
-                (0, 1)
-            } else {
-                (1, 0)
+                if n.iter().any(|&x| x != n[0]) {
+                    break n;
+                }
             };
-            let node = [a, b];
-            s.wire(pins[upper], p(pins[upper].x, up(node[upper])));
-            s.wire(pins[lower], p(pins[lower].x, down(node[lower])));
-            expected.push((s.components[idx].name.to_ascii_lowercase(), a, b));
+            // Each pin is wired straight up to its node's upper rail, or
+            // down to the lower rail if another pin of the part is above it
+            // in the same column, so no wire runs through a pin.
+            for (k, &pin) in pins.iter().enumerate() {
+                let blocked_above = pins.iter().any(|q| q.x == pin.x && q.y < pin.y);
+                let rail = if blocked_above {
+                    down(nodes[k])
+                } else {
+                    up(nodes[k])
+                };
+                s.wire(pin, p(pin.x, rail));
+            }
+            expected.push((s.components[idx].name.to_ascii_lowercase(), nodes));
         }
 
         let text = netlist(&s);
         let c = parse(&text);
-        assert_eq!(c.elements.len(), num_elems, "case {}\n{}", case, text);
+        let parsed: std::collections::HashMap<String, Vec<usize>> = c
+            .elements
+            .iter()
+            .map(|e| (e.name.clone(), vec![e.pos, e.neg]))
+            .chain(c.devices.iter().map(|d| (d.name.clone(), d.nodes.clone())))
+            .collect();
+        assert_eq!(parsed.len(), num_elems, "case {}\n{}", case, text);
         // Intended node -> parsed node must be a consistent bijection.
         let mut map: Vec<Option<usize>> = vec![None; num_nodes];
         map[0] = Some(0);
-        for (el, (name, a, b)) in c.elements.iter().zip(&expected) {
-            assert_eq!(&el.name, name, "case {}", case);
-            for (want, got) in [(*a, el.pos), (*b, el.neg)] {
+        for (name, nodes) in &expected {
+            let got = &parsed[name];
+            assert_eq!(got.len(), nodes.len(), "case {} {}", case, name);
+            for (&want, &got) in nodes.iter().zip(got) {
                 match map[want] {
                     Some(m) => assert_eq!(m, got, "case {} {}\n{}", case, name, text),
                     None => {
@@ -390,4 +399,73 @@ fn random_circuits_keep_their_topology() {
             }
         }
     }
+}
+
+#[test]
+fn bsim3_models_are_recognised_by_level() {
+    assert!(Model::default_bsim3(false).is_bsim3());
+    assert!(Model::default_bsim3(true).is_bsim3());
+    assert!(!Model::default_mos(false).is_bsim3());
+    let level8 = Model {
+        name: "m".into(),
+        params: vec![(" level ".into(), "8".into())],
+    };
+    assert!(level8.is_bsim3());
+}
+
+#[test]
+fn transient_settings_reach_the_simulator() {
+    use rspice::circuit::Method;
+    use rspice_schematic::IntegrationMethod;
+    // Defaults add nothing to the deck (the examples stay line for line).
+    let s = rc_step();
+    let text = netlist(&s);
+    assert!(!text.contains(".options"), "{}", text);
+    assert!(text.contains(".tran 10u 8m\n"), "{}", text);
+
+    let mut s = rc_step();
+    s.tran.tmax = "2m".into();
+    s.tran.method = IntegrationMethod::Gear;
+    s.tran.maxord = 4;
+    s.tran.reltol = "1e-5".into();
+    let text = netlist(&s);
+    assert!(
+        text.contains(".options method=gear maxord=4 reltol=1e-5\n.tran 10u 8m 0 2m\n"),
+        "{}",
+        text
+    );
+    let c = parse(&text);
+    assert_eq!(c.method, Method::Gear);
+    assert_eq!((c.options.maxord, c.options.reltol), (4, 1e-5));
+    assert_eq!(c.tran.as_ref().unwrap().tmax, Some(2e-3));
+    // The step really is limited by TMAX and the RC result stays exact.
+    let w = sim(&text);
+    assert!(w
+        .time
+        .windows(2)
+        .all(|p| p[1] - p[0] <= 2e-3 * (1.0 + 1e-9)));
+    let tau = 1e-3;
+    let v = w.at("v(out)", 2.5e-3).unwrap();
+    assert!((v - (1.0 - (-2e-3f64 / tau).exp())).abs() < 2e-3, "{v}");
+
+    // Gear-2 is the default order and needs no maxord; trapezoidal ignores it.
+    s.tran.maxord = 2;
+    assert!(netlist(&s).contains(".options method=gear reltol=1e-5\n"));
+    s.tran.method = IntegrationMethod::Trap;
+    s.tran.maxord = 5;
+    s.tran.reltol.clear();
+    assert!(!netlist(&s).contains(".options"));
+
+    // Files written before these settings existed still load.
+    let old = r#"{"version":1,"title":"t","tran":{"tstep":"1u","tstop":"1m"}}"#;
+    let s = Schematic::from_json(old).unwrap();
+    assert_eq!(s.tran.method, IntegrationMethod::Trap);
+    assert_eq!(s.tran.maxord, 2);
+    assert!(s.tran.tmax.is_empty() && s.tran.reltol.is_empty());
+    // And the new ones round-trip through JSON.
+    let mut s = rc_step();
+    s.tran.method = IntegrationMethod::Gear;
+    s.tran.maxord = 6;
+    s.tran.tmax = "1m".into();
+    assert_eq!(Schematic::from_json(&s.to_json()).unwrap(), s);
 }

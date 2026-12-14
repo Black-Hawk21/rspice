@@ -1,0 +1,171 @@
+{
+  "version": 1,
+  "title": "Half-wave rectifier with smoothing capacitor (junction and diffusion charge)",
+  "components": [
+    {
+      "name": "V1",
+      "pos": {
+        "x": 0,
+        "y": 0
+      },
+      "rotation": 0,
+      "kind": "vsource",
+      "source": {
+        "type": "sin",
+        "vo": "0",
+        "va": "5",
+        "freq": "1k",
+        "td": "",
+        "theta": "",
+        "phase": ""
+      }
+    },
+    {
+      "name": "D1",
+      "pos": {
+        "x": 6,
+        "y": -6
+      },
+      "rotation": 3,
+      "kind": "diode",
+      "model": {
+        "name": "dsig",
+        "params": [
+          [
+            "IS",
+            "2.52n"
+          ],
+          [
+            "N",
+            "1.752"
+          ],
+          [
+            "CJO",
+            "4p"
+          ],
+          [
+            "M",
+            "0.4"
+          ],
+          [
+            "TT",
+            "20n"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "C1",
+      "pos": {
+        "x": 12,
+        "y": 0
+      },
+      "rotation": 0,
+      "kind": "capacitor",
+      "value": "2u",
+      "ic": ""
+    },
+    {
+      "name": "R1",
+      "pos": {
+        "x": 18,
+        "y": 0
+      },
+      "rotation": 0,
+      "kind": "resistor",
+      "value": "1k"
+    },
+    {
+      "name": "",
+      "pos": {
+        "x": 6,
+        "y": 2
+      },
+      "rotation": 0,
+      "kind": "ground"
+    }
+  ],
+  "wires": [
+    {
+      "a": {
+        "x": 0,
+        "y": -2
+      },
+      "b": {
+        "x": 0,
+        "y": -6
+      }
+    },
+    {
+      "a": {
+        "x": 0,
+        "y": -6
+      },
+      "b": {
+        "x": 4,
+        "y": -6
+      }
+    },
+    {
+      "a": {
+        "x": 8,
+        "y": -6
+      },
+      "b": {
+        "x": 18,
+        "y": -6
+      }
+    },
+    {
+      "a": {
+        "x": 12,
+        "y": -6
+      },
+      "b": {
+        "x": 12,
+        "y": -2
+      }
+    },
+    {
+      "a": {
+        "x": 18,
+        "y": -6
+      },
+      "b": {
+        "x": 18,
+        "y": -2
+      }
+    },
+    {
+      "a": {
+        "x": 0,
+        "y": 2
+      },
+      "b": {
+        "x": 18,
+        "y": 2
+      }
+    }
+  ],
+  "labels": [
+    {
+      "pos": {
+        "x": 0,
+        "y": -6
+      },
+      "name": "in"
+    },
+    {
+      "pos": {
+        "x": 12,
+        "y": -6
+      },
+      "name": "out"
+    }
+  ],
+  "tran": {
+    "tstep": "1u",
+    "tstop": "3m",
+    "uic": false
+  }
+}

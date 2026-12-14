@@ -1,19 +1,30 @@
-//! Transient analysis with fixed-step trapezoidal / backward-Euler
-//! integration.
+//! Transient analysis with adaptive time steps and trapezoidal /
+//! backward-Euler integration.
 //!
 //! Each capacitor and inductor is replaced by its companion model for the
-//! step, which turns the circuit into a linear resistive network that is
-//! solved with MNA. Because every element is linear, the MNA matrix only
-//! depends on the step size and method, so its LU factors are cached and each
-//! step costs one forward/back substitution.
+//! step, which turns the circuit into a resistive network solved with MNA
+//! (plus Newton-Raphson when there are nonlinear devices). For a linear
+//! circuit the MNA matrix only depends on the step size and method, so LU
+//! factors are cached for steps that repeat (such as steps at TMAX).
 //!
-//! Time points land exactly on source breakpoints (pulse corners, PWL points),
-//! and the step right after a breakpoint uses backward Euler, as ngspice does,
-//! to damp the trapezoidal rule's ringing at discontinuities.
+//! The step size follows ngspice: it is set from the local truncation error
+//! of every charge and flux (tolerances RELTOL, ABSTOL, CHGTOL, TRTOL from
+//! `.options`), cut by 8 when Newton-Raphson fails within ITL4 iterations,
+//! capped at TMAX, and lands exactly on source breakpoints (pulse corners,
+//! PWL points). After t = 0 and each breakpoint the order drops to one
+//! (backward Euler) to damp the trapezoidal rule's ringing, and goes back
+//! to two once the error estimate allows a longer step that way.
+//!
+//! Output is every accepted time point, as ngspice writes by default, or the
+//! TSTEP grid with `.options interp`.
 
-use super::mna::{History, Layout, Step};
+use super::mna::{Formula, History, Layout, Step, MAX_ORDER};
+use super::newton::{self, ChargeHistory, Integration};
+use super::tline;
 use super::{SimError, Waveforms};
-use crate::circuit::{Circuit, ElementKind, Method, TimeScale, Waveform};
+use crate::circuit::{Circuit, ElementKind, Method, SimOptions, TimeScale, TranSpec, Waveform};
+use crate::devices::switch::{FirstMode, SwitchStates};
+use crate::devices::MAX_TERMINALS;
 use crate::linalg::{Lu, Matrix};
 use std::collections::HashMap;
 
@@ -25,11 +36,113 @@ pub fn operating_point(
     ts: TimeScale,
     pins: &[(usize, f64)],
 ) -> Result<(Layout, Vec<f64>), SimError> {
+    operating_point_with_switches(c, t, ts, pins).map(|(l, x, _)| (l, x))
+}
+
+/// [`operating_point`], also returning the switch states it settled in.
+pub fn operating_point_with_switches(
+    c: &Circuit,
+    t: f64,
+    ts: TimeScale,
+    pins: &[(usize, f64)],
+) -> Result<(Layout, Vec<f64>, SwitchStates), SimError> {
     let layout = Layout::new(c, pins);
     let m = layout.matrix(c, None);
-    let lu = factor(&layout, c, &m, t)?;
     let b = layout.rhs(c, t, ts, None, &[]);
-    Ok((layout, lu.solve(&b)))
+    let mut sw = SwitchStates::new(c);
+    if c.is_nonlinear() {
+        let x = match newton::solve_dc_last(c, &m, &b, vec![0.0; layout.size], &mut sw) {
+            Ok(x) => x,
+            Err((e, last)) if pins.is_empty() => {
+                sw.commit();
+                let (x, sw) = transient_op(c, &layout, t, last, sw)
+                    .map_err(|_| nr_error(&layout, c, e, t, None))?;
+                return Ok((layout, x, sw));
+            }
+            Err((e, _)) => return Err(nr_error(&layout, c, e, t, None)),
+        };
+        sw.commit();
+        return Ok((layout, x, sw));
+    }
+    match factor(&layout, c, &m, t) {
+        Ok(lu) => Ok((layout, lu.solve(&b), sw)),
+        // A node with no DC path (only capacitors, current sources):
+        // ngspice still finds an operating point with its transient op.
+        Err(e) if pins.is_empty() => {
+            let zero = vec![0.0; layout.size];
+            let (x, sw) = transient_op(c, &layout, t, zero, sw).map_err(|_| e)?;
+            Ok((layout, x, sw))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// ngspice's transient operating point (`optran.c`, Holger Vogt, BSD
+/// licence), its last resort when GMIN and source stepping fail: starting
+/// from the last iterate, integrate for 10 us with steps of at most 100 ns
+/// and the sources held at their values at `t`, and take the end point.
+pub(super) fn transient_op(
+    c: &Circuit,
+    layout: &Layout,
+    t: f64,
+    x: Vec<f64>,
+    sw: SwitchStates,
+) -> Result<(Vec<f64>, SwitchStates), SimError> {
+    const OP_STEP: f64 = 100e-9;
+    const OP_FINAL: f64 = 10e-6;
+    let hist = element_history(c, layout, &x);
+    let run = March {
+        tstep: OP_STEP,
+        tstop: OP_FINAL,
+        max_step: OP_STEP,
+        bps: vec![OP_FINAL],
+        record_from: f64::INFINITY,
+        source_time: Some(t),
+        uic: false,
+    };
+    march(c, layout, &run, x, &hist, sw, None).map(|(x, sw, _)| (x, sw))
+}
+
+/// Capacitor voltages and inductor currents read from a solution.
+fn element_history(c: &Circuit, layout: &Layout, x: &[f64]) -> Vec<History> {
+    let mut hist = vec![History::default(); c.elements.len()];
+    for (idx, e) in c.elements.iter().enumerate() {
+        let v = Layout::voltage(x, e.pos) - Layout::voltage(x, e.neg);
+        match e.kind {
+            ElementKind::Capacitor { .. } => hist[idx] = History { v, i: 0.0 },
+            ElementKind::Inductor { .. } => {
+                hist[idx] = History {
+                    v,
+                    i: x[layout.branch[idx].unwrap()],
+                }
+            }
+            _ => {}
+        }
+    }
+    hist
+}
+
+/// Convert a Newton failure to a [`SimError`]. `t` is the time point
+/// (`step` = `Some` during a transient step, `None` for an operating point).
+pub(super) fn nr_error(
+    layout: &Layout,
+    c: &Circuit,
+    e: newton::NrFailure,
+    t: f64,
+    step: Option<f64>,
+) -> SimError {
+    match e {
+        newton::NrFailure::Singular(col) => SimError::Singular {
+            unknown: layout.unknown_name(c, col),
+            time: t,
+        },
+        newton::NrFailure::NoConvergence => SimError::NoConvergence {
+            at: match step {
+                Some(h) => format!("t = {:e} s (step {:e} s)", t, h),
+                None => "the operating point".to_string(),
+            },
+        },
+    }
 }
 
 fn factor(layout: &Layout, c: &Circuit, m: &Matrix, t: f64) -> Result<Lu, SimError> {
@@ -39,42 +152,321 @@ fn factor(layout: &Layout, c: &Circuit, m: &Matrix, t: f64) -> Result<Lu, SimErr
     })
 }
 
+/// Step-control counters from a transient run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TranStats {
+    /// Accepted time points, not counting t = 0.
+    pub accepted: usize,
+    /// Steps rejected because the truncation error was too large.
+    pub rejected_lte: usize,
+    /// Steps rejected because Newton-Raphson did not converge.
+    pub rejected_newton: usize,
+    /// Highest integration order any accepted step used.
+    pub max_order: usize,
+}
+
 pub fn transient(c: &Circuit) -> Result<Waveforms, SimError> {
+    transient_with_stats(c).map(|(w, _)| w)
+}
+
+/// One integrated quantity at a time point: a charge (capacitor, device
+/// terminal) or flux (inductor) `q`, and the current (or, for an inductor,
+/// voltage) `i` it produces.
+#[derive(Debug, Clone, Copy, Default)]
+struct State {
+    q: f64,
+    i: f64,
+}
+
+/// Where each element's and device's integrated quantities sit in the
+/// state list: capacitors and inductors in element order, then every
+/// device terminal.
+struct StateMap {
+    elem: Vec<Option<usize>>,
+    dev: Vec<usize>,
+    len: usize,
+}
+
+impl StateMap {
+    fn new(c: &Circuit) -> StateMap {
+        let mut len = 0;
+        let elem = c
+            .elements
+            .iter()
+            .map(|e| match e.kind {
+                ElementKind::Capacitor { .. } | ElementKind::Inductor { .. } => {
+                    len += 1;
+                    Some(len - 1)
+                }
+                _ => None,
+            })
+            .collect();
+        let dev = c
+            .devices
+            .iter()
+            .map(|d| {
+                len += d.terminals();
+                len - d.terminals()
+            })
+            .collect();
+        StateMap { elem, dev, len }
+    }
+
+    /// States at the start of the transient.
+    fn initial(&self, c: &Circuit, hist: &[History], dev: &[ChargeHistory]) -> Vec<State> {
+        let mut out = vec![State::default(); self.len];
+        let coupled = c.couplings();
+        for (idx, ((e, h), k)) in c.elements.iter().zip(hist).zip(&self.elem).enumerate() {
+            match (e.kind.clone(), k) {
+                (ElementKind::Capacitor { c: cap, .. }, Some(k)) => {
+                    out[*k] = State {
+                        q: cap * h.v,
+                        i: h.i,
+                    }
+                }
+                (ElementKind::Inductor { l, .. }, Some(k)) => {
+                    // Flux, including the mutual part from coupled inductors.
+                    let q = l * h.i
+                        + coupled[idx]
+                            .iter()
+                            .map(|&(j, m)| m * hist[j].i)
+                            .sum::<f64>();
+                    out[*k] = State { q, i: h.v }
+                }
+                _ => {}
+            }
+        }
+        self.fill_devices(c, dev, &mut out);
+        out
+    }
+
+    /// States at the end of a step with solution `x`, history terms `ih`
+    /// (indexed like the states) and device state `dev`.
+    fn after_step(
+        &self,
+        c: &Circuit,
+        layout: &Layout,
+        x: &[f64],
+        step: Step,
+        ih: &[f64],
+        dev: &[ChargeHistory],
+    ) -> Vec<State> {
+        let mut out = vec![State::default(); self.len];
+        let coupled = c.couplings();
+        for (idx, (e, k)) in c.elements.iter().zip(&self.elem).enumerate() {
+            let Some(k) = *k else { continue };
+            let q = match e.kind {
+                ElementKind::Capacitor { c: cap, .. } => {
+                    cap * (Layout::voltage(x, e.pos) - Layout::voltage(x, e.neg))
+                }
+                ElementKind::Inductor { l, .. } => {
+                    l * x[layout.branch[idx].unwrap()]
+                        + coupled[idx]
+                            .iter()
+                            .map(|&(j, m)| m * x[layout.branch[j].unwrap()])
+                            .sum::<f64>()
+                }
+                _ => unreachable!(),
+            };
+            out[k] = State {
+                q,
+                i: step.ag[0] * q + ih[k],
+            };
+        }
+        self.fill_devices(c, dev, &mut out);
+        out
+    }
+
+    fn fill_devices(&self, c: &Circuit, dev: &[ChargeHistory], out: &mut [State]) {
+        for ((d, h), &base) in c.devices.iter().zip(dev).zip(&self.dev) {
+            for t in 0..d.terminals() {
+                out[base + t] = State {
+                    q: h.q[t] + h.qm[t],
+                    i: h.i[t],
+                };
+            }
+        }
+    }
+
+    /// History term of every element (zero for those without one).
+    fn element_terms(&self, ih: &[f64]) -> Vec<f64> {
+        self.elem.iter().map(|k| k.map_or(0.0, |k| ih[k])).collect()
+    }
+
+    /// History terms of every device terminal.
+    fn device_terms(&self, c: &Circuit, ih: &[f64]) -> Vec<[f64; MAX_TERMINALS]> {
+        c.devices
+            .iter()
+            .zip(&self.dev)
+            .map(|(d, &base)| {
+                let mut a = [0.0; MAX_TERMINALS];
+                a[..d.terminals()].copy_from_slice(&ih[base..base + d.terminals()]);
+                a
+            })
+            .collect()
+    }
+}
+
+/// Accepted history of one state: `past[j]` is its charge `j + 1` points
+/// back (`past[0]` the last accepted point) and `last_i` its current there.
+#[derive(Debug, Clone, Copy)]
+struct Past {
+    q: [f64; MAX_ORDER + 1],
+    last_i: f64,
+}
+
+/// Largest factor a step may grow by at Gear orders above 2: variable-step
+/// BDF of order 3 and up loses accuracy (and stability) when the step
+/// changes quickly.
+const HIGH_ORDER_GROWTH: f64 = 1.25;
+
+/// Whether any state oscillates over its last five points. For a mode
+/// `exp(lambda t)` the ratios q3/q1 and q4/q2 of its derivatives are
+/// `lambda^2`, negative when the mode is more oscillatory than damped
+/// (|Im lambda| > |Re lambda|). Gear of order 3 and up is not A-stable and
+/// amplifies such modes, so the order is held at 2 while any is visible.
+/// Oscillations resolved by more than about 25 points per period (where
+/// the growth per step is negligible) and round-off are ignored.
+fn oscillating(new: &[State], past: &[Past], deltas: &[f64; MAX_ORDER + 1]) -> bool {
+    // Times of the five points relative to the newest, newest first.
+    let mut t = [0.0; 5];
+    for k in 1..5 {
+        t[k] = t[k - 1] - deltas[k - 1];
+    }
+    let span = -t[4];
+    new.iter().zip(past).any(|(n, p)| {
+        let mut d = [n.q, p.q[0], p.q[1], p.q[2], p.q[3]];
+        let mut dd = [0.0; 5];
+        dd[0] = d[0];
+        for order in 1..5 {
+            for i in 0..5 - order {
+                d[i] = (d[i] - d[i + 1]) / (t[i] - t[i + order]);
+            }
+            dd[order] = d[0];
+        }
+        // dd[j] is about q_j / j! (q_j the j-th derivative), so
+        // q3 / q1 = 6 dd[3] / dd[1] and q4 / q2 = 12 dd[4] / dd[2].
+        // An oscillation counts once |lambda| * span > 1, i.e. fewer than
+        // about 25 points per period.
+        let test =
+            |lo: f64, hi: f64, f: f64| lo * hi < 0.0 && (f * hi).abs() * span * span > lo.abs();
+        test(dd[1], dd[3], 6.0) || test(dd[2], dd[4], 12.0)
+    })
+}
+
+/// Largest step the local truncation error allows, as ngspice's `CKTterr`
+/// computes it for each state and takes the minimum. `new` holds the states
+/// at the end of the trial step, `past` their accepted history and `deltas`
+/// the trial step followed by the accepted steps before it.
+fn truncation_limit(
+    opt: &SimOptions,
+    formula: Formula,
+    new: &[State],
+    past: &[Past],
+    deltas: &[f64; MAX_ORDER + 1],
+    order: usize,
+) -> f64 {
+    // Error constants (order 1 is backward Euler for both).
+    const TRAP: [f64; 2] = [0.5, 0.083_333_333_33];
+    const GEAR: [f64; MAX_ORDER] = [
+        0.5,
+        0.222_222_222_2,
+        0.136_363_636_4,
+        0.096,
+        0.072_992_700_73,
+        0.058_309_037_90,
+    ];
+    let factor = match formula {
+        Formula::Trapezoidal => TRAP[order - 1],
+        Formula::Gear => GEAR[order - 1],
+    };
+    let h = deltas[0];
+    let mut limit = f64::INFINITY;
+    for (n, p) in new.iter().zip(past) {
+        let current_tol = opt.abstol + opt.reltol * n.i.abs().max(p.last_i.abs());
+        let charge_tol = opt.reltol * n.q.abs().max(p.q[0].abs()).max(opt.chgtol) / h;
+        let tol = current_tol.max(charge_tol);
+        // Divided differences of q over the last order + 2 points.
+        let mut diff = [0.0; MAX_ORDER + 2];
+        diff[0] = n.q;
+        diff[1..].copy_from_slice(&p.q);
+        let mut span = *deltas;
+        let mut j = order;
+        loop {
+            for i in 0..=j {
+                diff[i] = (diff[i] - diff[i + 1]) / span[i];
+            }
+            if j == 0 {
+                break;
+            }
+            j -= 1;
+            for i in 0..=j {
+                span[i] = span[i + 1] + deltas[i];
+            }
+        }
+        let mut del = opt.trtol * tol / opt.abstol.max(factor * diff[0].abs());
+        if order == 2 {
+            del = del.sqrt();
+        } else if order > 2 {
+            del = (del.ln() / order as f64).exp();
+        }
+        limit = limit.min(del);
+    }
+    limit
+}
+
+/// Transient analysis with ngspice's time-step control.
+///
+/// Each step is solved and then checked against the local truncation error
+/// of every capacitor charge, inductor flux and device charge. A step whose
+/// error is too large is rejected and retried shorter; otherwise the next
+/// step is sized from the error estimate (at most doubling). A step where
+/// Newton-Raphson fails is retried at an eighth of its length. Integration
+/// starts with backward Euler after t = 0 and every source breakpoint and
+/// moves to trapezoidal (second order) once the error estimate allows it.
+/// Steps never exceed TMAX (default: the smaller of TSTEP and a fiftieth of
+/// the simulated interval) and land exactly on every breakpoint.
+pub fn transient_with_stats(c: &Circuit) -> Result<(Waveforms, TranStats), SimError> {
     let spec = c.tran.as_ref().ok_or(SimError::NoAnalysis)?;
+    let opt = c.options;
     let ts = TimeScale {
         tstep: spec.tstep,
         tstop: spec.tstop,
     };
 
-    // Step size: as ngspice's default TMAX, never coarser than 1/50 of the
-    // simulated interval.
-    let mut h_nom = spec.tstep.min((spec.tstop - spec.tstart) / 50.0);
-    if let Some(tmax) = spec.tmax {
-        if tmax > 0.0 {
-            h_nom = h_nom.min(tmax);
-        }
-    }
-    let eps = 1e-9 * h_nom;
+    let max_step = match spec.tmax {
+        Some(tmax) if tmax > 0.0 => tmax,
+        _ => spec.tstep.min((spec.tstop - spec.tstart) / 50.0),
+    };
+    let delmin = 1e-11 * max_step;
+    // Breakpoints closer than this are merged (ngspice with XSPICE).
+    let min_break = 10.0 * delmin;
 
-    // Breakpoints from all sources, plus TSTOP.
-    let mut bps: Vec<f64> = c
-        .elements
-        .iter()
-        .flat_map(|e| match &e.kind {
-            ElementKind::VoltageSource { wave } | ElementKind::CurrentSource { wave } => {
-                wave.breakpoints(ts)
-            }
-            _ => Vec::new(),
-        })
-        .collect();
+    // Breakpoints from all sources, plus TSTOP (and TSTEP with UIC, to
+    // damp the ringing that follows an inconsistent initial state).
+    let mut bps: Vec<f64> =
+        c.elements
+            .iter()
+            .flat_map(|e| match &e.kind {
+                ElementKind::VoltageSource { wave, .. }
+                | ElementKind::CurrentSource { wave, .. } => wave.breakpoints(ts),
+                _ => Vec::new(),
+            })
+            .collect();
+    if spec.uic && spec.tstep < spec.tstop {
+        bps.push(spec.tstep);
+    }
+    bps.retain(|&b| b > min_break);
     bps.push(spec.tstop);
     bps.sort_by(f64::total_cmp);
-    bps.dedup_by(|a, b| (*a - *b).abs() <= eps);
+    bps.dedup_by(|a, b| (*a - *b).abs() <= min_break);
+    *bps.last_mut().unwrap() = spec.tstop;
 
     // Initial state.
     let layout = Layout::new(c, &[]);
     let mut hist = vec![History::default(); c.elements.len()];
-    let mut x = if spec.uic {
+    let mut sw = SwitchStates::new(c);
+    let x = if spec.uic {
         let mut x = vec![0.0; layout.size];
         for &(node, v) in &c.initial_conditions {
             if let Some(r) = Layout::row(node) {
@@ -99,108 +491,342 @@ pub fn transient(c: &Circuit) -> Result<Waveforms, SimError> {
         // voltages and inductor currents when that is solvable.
         consistent_uic_point(c, &layout, &hist, ts).unwrap_or(x)
     } else {
-        let (op_layout, xop) = operating_point(c, 0.0, ts, &c.initial_conditions)?;
+        let (op_layout, xop, op_sw) =
+            operating_point_with_switches(c, 0.0, ts, &c.initial_conditions)?;
+        sw = op_sw;
         // Drop the extra .ic pin unknowns; the rest share the same layout.
         let x: Vec<f64> = xop[..layout.size].to_vec();
         debug_assert_eq!(op_layout.size, layout.size + c.initial_conditions.len());
-        for (idx, e) in c.elements.iter().enumerate() {
-            let v = Layout::voltage(&x, e.pos) - Layout::voltage(&x, e.neg);
-            match e.kind {
-                ElementKind::Capacitor { .. } => hist[idx] = History { v, i: 0.0 },
-                ElementKind::Inductor { .. } => {
-                    hist[idx] = History {
-                        v,
-                        i: x[layout.branch[idx].unwrap()],
-                    }
-                }
-                _ => {}
-            }
-        }
+        hist = element_history(c, &layout, &x);
         x
     };
 
     let mut out = Output::new(c, &layout);
-    if spec.tstart <= 0.0 {
+    let keep_all = opt.interp;
+    if spec.tstart <= 0.0 || keep_all {
         out.record(0.0, &x);
     }
+    let run = March {
+        tstep: spec.tstep,
+        tstop: spec.tstop,
+        max_step,
+        bps,
+        record_from: if keep_all { 0.0 } else { spec.tstart },
+        source_time: None,
+        uic: spec.uic,
+    };
+    let (_, _, stats) = march(c, &layout, &run, x, &hist, sw, Some(&mut out))?;
+    let w = out.finish();
+    let w = if keep_all { interpolate(&w, spec) } else { w };
+    Ok((w, stats))
+}
 
-    let mut cache: HashMap<(u64, bool), Lu> = HashMap::new();
+/// Time-stepping parameters for [`march`].
+struct March {
+    tstep: f64,
+    tstop: f64,
+    max_step: f64,
+    /// Breakpoints, sorted, ending with `tstop`.
+    bps: Vec<f64>,
+    /// Points are recorded from this time on.
+    record_from: f64,
+    /// Transmission lines start from their `IC=` values instead of the
+    /// starting solution.
+    uic: bool,
+    /// Sources (and behavioural `time`) held at this time instead of
+    /// following the step: ngspice's transient operating point.
+    source_time: Option<f64>,
+}
+
+/// Integrate from t = 0 (solution `x`, capacitor/inductor states `hist`,
+/// switch states `sw`) to `run.tstop`, recording accepted points into
+/// `out`. Returns the final solution, switch states and step statistics.
+fn march(
+    c: &Circuit,
+    layout: &Layout,
+    run: &March,
+    mut x: Vec<f64>,
+    hist: &[History],
+    mut sw: SwitchStates,
+    mut out: Option<&mut Output>,
+) -> Result<(Vec<f64>, SwitchStates, TranStats), SimError> {
+    let opt = c.options;
+    let ts = TimeScale {
+        tstep: run.tstep,
+        tstop: run.tstop,
+    };
+    let max_step = run.max_step;
+    let delmin = 1e-11 * max_step;
+    let min_break = 10.0 * delmin;
+    // Transmission lines add breakpoints as their waves bend.
+    let mut bps = run.bps.clone();
+    let mut lines = tline::start(c, layout, &x, run.uic);
+    let (formula, max_order) = match c.method {
+        Method::Trapezoidal => (Formula::Trapezoidal, opt.maxord.clamp(1, 2)),
+        Method::Gear => (Formula::Gear, opt.maxord.clamp(1, MAX_ORDER)),
+        Method::BackwardEuler => (Formula::Gear, 1),
+    };
+    let nonlinear = c.is_nonlinear();
+    let mut dev_hist: Vec<ChargeHistory> = newton::charge_history(c, &x, Integration::Dc);
+    // Solution at the accepted point before `x` (a copy at the start).
+    let mut x_prev = x.clone();
+    let mut matrices: HashMap<u64, Matrix> = HashMap::new();
+    let mut cache: HashMap<u64, Lu> = HashMap::new();
+
+    // Accepted history of every integrated quantity (padded with copies of
+    // the initial point, as ngspice does).
+    let map = StateMap::new(c);
+    let mut past: Vec<Past> = map
+        .initial(c, hist, &dev_hist)
+        .iter()
+        .map(|s| Past {
+            q: [s.q; MAX_ORDER + 1],
+            last_i: s.i,
+        })
+        .collect();
+    // deltas[0] is the step being tried, deltas[1..] the accepted ones.
+    let mut deltas = [max_step; MAX_ORDER + 1];
+
+    let mut stats = TranStats::default();
     let mut t = 0.0;
     let mut bp = 0;
-    let mut after_breakpoint = true; // first step uses backward Euler
-                                     // Step size limit that restarts small after every breakpoint and doubles
-                                     // each step up to `h_nom` (ngspice restarts at a tenth of the step or of
-                                     // the gap to the next breakpoint, whichever is smaller).
-    let mut h_limit = 0.1 * h_nom.min(bps[0]);
-    while t < spec.tstop - eps {
-        while bps[bp] <= t + eps {
-            bp += 1;
-        }
+    let mut order = 1;
+    let mut first = true;
+    // Accepted steps since t = 0 or the last breakpoint: Gear above second
+    // order only uses history from after the last discontinuity.
+    let mut since_bp = 0usize;
+    // t = 0 counts as a breakpoint: start at a tenth of a tenth of the
+    // smaller of the gap to the first breakpoint and the default step.
+    let mut save_delta = run.tstop / 50.0;
+    let mut delta = (run.tstop / 100.0).min(run.tstep) / 10.0;
+    delta = delta.min(0.1 * save_delta.min(bps[0])) / 10.0;
+
+    while bp < bps.len() {
+        delta = delta.min(max_step);
         let next_bp = bps[bp];
-        let mut h = h_nom.min(h_limit);
-        let hits = t + h >= next_bp - eps;
-        if hits {
-            h = next_bp - t;
-        } else if next_bp - (t + h) < 0.5 * h {
-            // Avoid a sliver step right before the breakpoint.
-            h = 0.5 * (next_bp - t);
+        let mut hits = false;
+        if t + delta >= next_bp - delmin {
+            // ngspice (with XSPICE) remembers the step only when it
+            // overshoots the breakpoint; landing on it keeps the old one.
+            if t + delta > next_bp {
+                save_delta = delta;
+            }
+            delta = next_bp - t;
+            hits = true;
         }
-        let t_new = if hits { next_bp } else { t + h };
+        let t_new = if hits { next_bp } else { t + delta };
+        let t_src = run.source_time.unwrap_or(t_new);
+        deltas[0] = delta;
 
-        let method = if after_breakpoint {
-            Method::BackwardEuler
+        let step = Step::new(formula, order, &deltas, opt.xmu);
+        let ih: Vec<f64> = past.iter().map(|p| step.history(&p.q, p.last_i)).collect();
+        let dev_ih = map.device_terms(c, &ih);
+        let key = step.ag[0].to_bits();
+        let mut terms = map.element_terms(&ih);
+        tline::inputs(&lines, t_new, &mut terms);
+        let b = layout.rhs(c, t_src, ts, Some(step), &terms);
+
+        let x_new = if nonlinear {
+            if matrices.len() > 32 {
+                matrices.clear();
+            }
+            let m = matrices
+                .entry(key)
+                .or_insert_with(|| layout.matrix(c, Some(step)));
+            let integ = Integration::Tran {
+                step,
+                hist: &dev_hist,
+                ih: &dev_ih,
+                prev: &x,
+                time: t_src,
+            };
+            // Start from the linear extrapolation of the last two points
+            // (ngspice's DEVpred).
+            let ratio = delta / deltas[1];
+            let guess: Vec<f64> = x
+                .iter()
+                .zip(&x_prev)
+                .map(|(&a, &b)| (1.0 + ratio) * a - ratio * b)
+                .collect();
+            sw.first = FirstMode::Pred;
+            match newton::newton(c, m, &b, guess, integ, 0.0, opt.itl4, &mut sw) {
+                Ok(xn) => xn,
+                Err(newton::NrFailure::Singular(col)) => {
+                    return Err(nr_error(
+                        layout,
+                        c,
+                        newton::NrFailure::Singular(col),
+                        t_new,
+                        Some(delta),
+                    ));
+                }
+                Err(e) => {
+                    stats.rejected_newton += 1;
+                    order = 1;
+                    delta = shrink(delta / 8.0, delta, delmin)
+                        .ok_or_else(|| nr_error(layout, c, e, t_new, Some(delta)))?;
+                    continue;
+                }
+            }
         } else {
-            c.method
+            if !cache.contains_key(&key) {
+                if cache.len() > 32 {
+                    cache.clear();
+                }
+                let m = layout.matrix(c, Some(step));
+                cache.insert(key, factor(layout, c, &m, t_new)?);
+            }
+            cache[&key].solve(&b)
         };
-        let step = Step { h, method };
 
-        let key = (h.to_bits(), method == Method::Trapezoidal);
-        if !cache.contains_key(&key) {
-            if cache.len() > 32 {
-                cache.clear();
+        let new_dev = if nonlinear {
+            newton::charge_history(
+                c,
+                &x_new,
+                Integration::Tran {
+                    step,
+                    hist: &dev_hist,
+                    ih: &dev_ih,
+                    prev: &x,
+                    time: t_src,
+                },
+            )
+        } else {
+            Vec::new()
+        };
+        let new_states = map.after_step(c, layout, &x_new, step, &ih, &new_dev);
+
+        // Truncation error check (skipped for the very first step, whose
+        // history is only the padded initial point).
+        let step_order = order;
+        let mut next_delta = delta;
+        if !first {
+            let sw_limit = crate::devices::switch::step_limit(c, &sw, delta)
+                .min(tline::step_limit(c, layout, &lines, &x_new, t_new, &deltas));
+            let lte = |ord: usize| {
+                let growth = if ord > 2 { HIGH_ORDER_GROWTH } else { 2.0 };
+                (growth * delta).min(sw_limit).min(truncation_limit(
+                    &opt,
+                    formula,
+                    &new_states,
+                    &past,
+                    &deltas,
+                    ord,
+                ))
+            };
+            let mut new_delta = lte(order);
+            if new_delta <= 0.9 * delta {
+                stats.rejected_lte += 1;
+                delta = shrink(new_delta, delta, delmin).ok_or(SimError::TimestepTooSmall {
+                    time: t_new,
+                    step: new_delta,
+                })?;
+                continue;
             }
-            let m = layout.matrix(c, Some(step));
-            cache.insert(key, factor(&layout, c, &m, t_new)?);
-        }
-        let b = layout.rhs(c, t_new, ts, Some(step), &hist);
-        x = cache[&key].solve(&b);
-
-        // Advance companion-model history.
-        for (idx, e) in c.elements.iter().enumerate() {
-            let v = Layout::voltage(&x, e.pos) - Layout::voltage(&x, e.neg);
-            match e.kind {
-                ElementKind::Capacitor { c: cap, .. } => {
-                    let g = super::mna::cap_geq(cap, step);
-                    let old = hist[idx];
-                    let i = match method {
-                        Method::BackwardEuler => g * (v - old.v),
-                        Method::Trapezoidal => g * (v - old.v) - old.i,
-                    };
-                    hist[idx] = History { v, i };
+            if order == 1 && max_order > 1 {
+                // ngspice: try second order, and keep it if it allows a 5%
+                // longer step (the next step comes from that estimate
+                // either way).
+                new_delta = lte(2);
+                if new_delta > 1.05 * delta {
+                    order = 2;
                 }
-                ElementKind::Inductor { .. } => {
-                    hist[idx] = History {
-                        v,
-                        i: x[layout.branch[idx].unwrap()],
-                    }
+            } else if order >= 2 && max_order > 2 {
+                // Gear beyond second order (ngspice stops at 2): move up
+                // when that allows a 5% longer step, and back down from
+                // order 3 or more when the lower order allows at least as
+                // long a step.
+                let calm = !oscillating(&new_states, &past, &deltas);
+                let up = if calm && order < max_order && order < since_bp {
+                    lte(order + 1)
+                } else {
+                    0.0
+                };
+                let down = if order > 2 { lte(order - 1) } else { 0.0 };
+                if order > 2 && !calm {
+                    order = 2;
+                    new_delta = lte(2);
+                } else if up > 1.05 * new_delta && up >= down {
+                    order += 1;
+                    new_delta = up;
+                } else if down >= new_delta {
+                    order -= 1;
+                    new_delta = down;
                 }
-                _ => {}
             }
+            next_delta = new_delta;
         }
 
+        // Accept the step.
+        for (p, n) in past.iter_mut().zip(&new_states) {
+            p.q.copy_within(0..MAX_ORDER, 1);
+            p.q[0] = n.q;
+            p.last_i = n.i;
+        }
+        for time in tline::accept(c, layout, &mut lines, &x_new, t_new, &deltas, min_break) {
+            tline::set_break(&mut bps, time, t_new, min_break, run.tstop);
+        }
+        deltas.copy_within(0..MAX_ORDER, 1);
+        x_prev = std::mem::replace(&mut x, x_new);
+        dev_hist = new_dev;
+        sw.commit();
         t = t_new;
-        after_breakpoint = hits;
-        h_limit = if hits {
-            let gap = bps.get(bp + 1).map_or(h_nom, |&b| b - t);
-            0.1 * h_nom.min(gap)
-        } else {
-            2.0 * h
-        };
-        if t >= spec.tstart - eps {
-            out.record(t, &x);
+        first = false;
+        since_bp += 1;
+        stats.accepted += 1;
+        stats.max_order = stats.max_order.max(step_order);
+        if let Some(o) = out.as_mut() {
+            if t >= run.record_from * (1.0 - 1e-12) {
+                o.record(t, &x);
+            }
+        }
+
+        delta = next_delta;
+        if hits {
+            bp += 1;
+            // After a breakpoint: first order, and at most a tenth of the
+            // step before it or of the gap to the next breakpoint.
+            order = 1;
+            since_bp = 0;
+            if let Some(&nb) = bps.get(bp) {
+                delta = delta.min(0.1 * save_delta.min(nb - t));
+            }
         }
     }
-    Ok(out.finish())
+    Ok((x, sw, stats))
+}
+
+/// Step to retry with after a rejection: `proposed`, or the minimum step
+/// once if it falls below that; `None` when the step that failed was
+/// already the minimum.
+fn shrink(proposed: f64, failed: f64, delmin: f64) -> Option<f64> {
+    if proposed > delmin {
+        Some(proposed)
+    } else if failed > delmin {
+        Some(delmin)
+    } else {
+        None
+    }
+}
+
+/// Resample accepted time points onto TSTART, TSTART + TSTEP, ... TSTOP
+/// (ngspice's `interp` option), linearly.
+fn interpolate(w: &Waveforms, spec: &TranSpec) -> Waveforms {
+    let n = ((spec.tstop - spec.tstart) / spec.tstep * (1.0 + 1e-9)).floor() as usize;
+    let time: Vec<f64> = (0..=n)
+        .map(|k| (spec.tstart + k as f64 * spec.tstep).min(spec.tstop))
+        .collect();
+    let data = w
+        .names
+        .iter()
+        .map(|name| time.iter().map(|&t| w.at(name, t).unwrap()).collect())
+        .collect();
+    Waveforms {
+        scale: w.scale.clone(),
+        time,
+        names: w.names.clone(),
+        data,
+    }
 }
 
 /// With UIC there is no operating point, so the t = 0 node voltages are found
@@ -222,9 +848,13 @@ fn consistent_uic_point(
         e.kind = match e.kind {
             ElementKind::Capacitor { .. } => ElementKind::VoltageSource {
                 wave: Waveform::Dc(h.v),
+                ac: None,
+                dc: None,
             },
             ElementKind::Inductor { .. } => ElementKind::CurrentSource {
                 wave: Waveform::Dc(h.i),
+                ac: None,
+                dc: None,
             },
             ref k => k.clone(),
         };
@@ -253,12 +883,14 @@ impl Output {
     pub(super) fn new(c: &Circuit, layout: &Layout) -> Output {
         let mut names = Vec::new();
         let mut cols = Vec::new();
-        for n in 1..c.num_nodes() {
+        for n in (1..c.num_nodes()).filter(|&n| !c.is_internal(n)) {
             names.push(format!("v({})", c.node_names[n]));
             cols.push(n - 1);
         }
         for (e, br) in c.elements.iter().zip(&layout.branch) {
-            if let Some(k) = br {
+            // Internal branches (named with '#', like a line's ports) are
+            // not printed, as in ngspice.
+            if let (Some(k), false) = (br, e.name.contains('#')) {
                 names.push(format!("i({})", e.name));
                 cols.push(*k);
             }

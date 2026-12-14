@@ -42,5 +42,6 @@ pub mod value;
 
 pub use export::{export, Connectivity, Diagnostic, Export, Severity, Subject};
 pub use model::{
-    Component, Device, Label, Pt, Schematic, Source, TranSettings, Wire, FORMAT_VERSION, HALF_LEN,
+    Component, Device, IntegrationMethod, Label, Model, Pt, Schematic, Source, TranSettings, Wire,
+    BJT_PARAMS, BSIM3_PARAMS, DIODE_PARAMS, FORMAT_VERSION, HALF_LEN, MOS_PARAMS,
 };

@@ -1,10 +1,17 @@
 //! Circuit analyses.
 
+pub mod ac;
 pub mod dc;
+pub mod four;
 pub mod mna;
+pub mod newton;
+pub mod noise;
+pub mod tf;
+mod tline;
 pub mod tran;
 
 use crate::circuit::Circuit;
+use crate::complex::Complex;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -17,8 +24,18 @@ pub enum SimError {
     /// Singular MNA matrix in `.op` or at a `.dc` sweep point (`at` says
     /// which, e.g. `v1 = 2`).
     SingularDc { unknown: String, at: String },
+    /// Singular small-signal matrix at frequency `freq` (Hz) in `.ac`.
+    SingularAc { unknown: String, freq: f64 },
     /// A `.dc` sweep names an element that cannot be swept.
     BadSweep(String),
+    /// Newton-Raphson did not converge for the nonlinear devices (`at` says
+    /// where, e.g. `the operating point` or `t = 1e-6 s`).
+    NoConvergence { at: String },
+    /// A `.noise`, `.tf` or `.four` request that cannot be carried out.
+    BadAnalysis(String),
+    /// The transient step had to be cut below the minimum (1e-11 of TMAX)
+    /// at time `time` to meet the truncation-error tolerance.
+    TimestepTooSmall { time: f64, step: f64 },
 }
 
 impl fmt::Display for SimError {
@@ -26,7 +43,7 @@ impl fmt::Display for SimError {
         match self {
             SimError::NoAnalysis => write!(
                 f,
-                "no supported analysis (.op, .dc, .tran) found in netlist"
+                "no supported analysis (.op, .dc, .ac, .tran, .noise, .tf) found in netlist"
             ),
             SimError::Singular { unknown, time } => write!(
                 f,
@@ -38,7 +55,22 @@ impl fmt::Display for SimError {
                 "singular matrix in DC analysis at {} (check the circuit around {})",
                 at, unknown
             ),
-            SimError::BadSweep(msg) => write!(f, "{}", msg),
+            SimError::SingularAc { unknown, freq } => write!(
+                f,
+                "singular matrix in AC analysis at f = {:e} Hz (check the circuit around {})",
+                freq, unknown
+            ),
+            SimError::BadSweep(msg) | SimError::BadAnalysis(msg) => write!(f, "{}", msg),
+            SimError::NoConvergence { at } => write!(
+                f,
+                "Newton-Raphson did not converge at {} (check device models and bias)",
+                at
+            ),
+            SimError::TimestepTooSmall { time, step } => write!(
+                f,
+                "time step too small at t = {:e} s (needed {:e} s)",
+                time, step
+            ),
         }
     }
 }
@@ -109,32 +141,117 @@ impl Waveforms {
     }
 }
 
+/// How complex `.ac` results are written as real columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AcFormat {
+    /// `mag(v(out))` and `phase(v(out))`, the phase in degrees.
+    #[default]
+    MagPhase,
+    /// `re(v(out))` and `im(v(out))`.
+    ReIm,
+}
+
+/// `.ac` output: complex phasors of every signal at each frequency.
+#[derive(Debug, Clone)]
+pub struct AcResult {
+    /// Analysis frequencies in Hz.
+    pub freq: Vec<f64>,
+    /// Signal names, e.g. `v(out)` or `i(v1)`.
+    pub names: Vec<String>,
+    /// `data[k][j]` is signal `k` at `freq[j]`.
+    pub data: Vec<Vec<Complex>>,
+}
+
+impl AcResult {
+    /// Signal by name (case-insensitive), e.g. `v(out)`.
+    pub fn signal(&self, name: &str) -> Option<&[Complex]> {
+        let name = name.to_ascii_lowercase();
+        self.names
+            .iter()
+            .position(|n| *n == name)
+            .map(|k| self.data[k].as_slice())
+    }
+
+    /// Real-valued table with scale `frequency` and two columns per signal,
+    /// for CSV output and plotting.
+    pub fn to_waveforms(&self, format: AcFormat) -> Waveforms {
+        let mut names = Vec::new();
+        let mut data = Vec::new();
+        for (name, col) in self.names.iter().zip(&self.data) {
+            let (a, b): (Vec<f64>, Vec<f64>) = match format {
+                AcFormat::MagPhase => col.iter().map(|z| (z.abs(), z.arg_deg())).unzip(),
+                AcFormat::ReIm => col.iter().map(|z| (z.re, z.im)).unzip(),
+            };
+            let (ta, tb) = match format {
+                AcFormat::MagPhase => ("mag", "phase"),
+                AcFormat::ReIm => ("re", "im"),
+            };
+            names.push(format!("{}({})", ta, name));
+            names.push(format!("{}({})", tb, name));
+            data.push(a);
+            data.push(b);
+        }
+        Waveforms {
+            scale: "frequency".to_string(),
+            time: self.freq.clone(),
+            names,
+            data,
+        }
+    }
+}
+
 /// Kind of analysis a result came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnalysisKind {
     Op,
     Dc,
+    Ac,
     Tran,
+    /// `.tf`: one row with the gain and input / output resistance.
+    Tf,
+    /// `.noise` spectra.
+    Noise,
+    /// `.noise` totals integrated over the sweep (one row).
+    NoiseTotal,
+    /// `.four` harmonic table.
+    Four,
+    /// `.four` total harmonic distortion (one row).
+    FourThd,
 }
 
 impl AnalysisKind {
-    /// Short lowercase name, `op`, `dc` or `tran`.
+    /// Short lowercase name: `op`, `dc`, `ac`, `tran`, `tf`, `noise`,
+    /// `noise-total`, `four` or `four-thd`.
     pub fn name(self) -> &'static str {
         match self {
             AnalysisKind::Op => "op",
             AnalysisKind::Dc => "dc",
+            AnalysisKind::Ac => "ac",
             AnalysisKind::Tran => "tran",
+            AnalysisKind::Tf => "tf",
+            AnalysisKind::Noise => "noise",
+            AnalysisKind::NoiseTotal => "noise-total",
+            AnalysisKind::Four => "four",
+            AnalysisKind::FourThd => "four-thd",
         }
     }
 }
 
-/// Run the deck's main analysis: `.tran` if present, else `.dc`, else `.op`.
-/// Use [`run_all`] to get every requested analysis.
+/// Run the deck's main analysis: `.tran` if present, else `.dc`, else `.ac`
+/// (as magnitude and phase), else `.noise` (spectra), else `.tf`, else
+/// `.op`. Use [`run_all`] to get every requested analysis, or [`ac::ac`],
+/// [`noise::noise`] and [`four::fourier`] for the structured results.
 pub fn run(c: &Circuit) -> Result<Waveforms, SimError> {
     if c.tran.is_some() {
         tran::transient(c)
     } else if c.dc.is_some() {
         dc::dc_sweep(c)
+    } else if c.ac.is_some() {
+        Ok(ac::ac(c)?.to_waveforms(AcFormat::MagPhase))
+    } else if c.noise.is_some() {
+        Ok(noise::noise(c)?.to_waveforms())
+    } else if c.tf.is_some() {
+        tf::tf(c)
     } else if c.op {
         dc::op(c)
     } else {
@@ -143,8 +260,17 @@ pub fn run(c: &Circuit) -> Result<Waveforms, SimError> {
 }
 
 /// Run every analysis requested in the deck, in the order `.op`, `.dc`,
-/// `.tran`.
+/// `.tf`, `.ac`, `.noise` (spectra, then totals), `.tran`, `.four`
+/// (harmonics, then THD), writing `.ac` results as magnitude and phase.
 pub fn run_all(c: &Circuit) -> Result<Vec<(AnalysisKind, Waveforms)>, SimError> {
+    run_all_with(c, AcFormat::MagPhase)
+}
+
+/// [`run_all`] with a choice of `.ac` output format.
+pub fn run_all_with(
+    c: &Circuit,
+    ac_format: AcFormat,
+) -> Result<Vec<(AnalysisKind, Waveforms)>, SimError> {
     let mut out = Vec::new();
     if c.op {
         out.push((AnalysisKind::Op, dc::op(c)?));
@@ -152,8 +278,29 @@ pub fn run_all(c: &Circuit) -> Result<Vec<(AnalysisKind, Waveforms)>, SimError> 
     if c.dc.is_some() {
         out.push((AnalysisKind::Dc, dc::dc_sweep(c)?));
     }
+    if c.tf.is_some() {
+        out.push((AnalysisKind::Tf, tf::tf(c)?));
+    }
+    if c.ac.is_some() {
+        out.push((AnalysisKind::Ac, ac::ac(c)?.to_waveforms(ac_format)));
+    }
+    if c.noise.is_some() {
+        let n = noise::noise(c)?;
+        out.push((AnalysisKind::Noise, n.to_waveforms()));
+        out.push((AnalysisKind::NoiseTotal, n.totals()));
+    }
     if c.tran.is_some() {
-        out.push((AnalysisKind::Tran, tran::transient(c)?));
+        let w = tran::transient(c)?;
+        let four = if c.four.is_empty() {
+            None
+        } else {
+            Some(four::fourier(&w, &c.four)?)
+        };
+        out.push((AnalysisKind::Tran, w));
+        if let Some(f) = four {
+            out.push((AnalysisKind::Four, four::to_waveforms(&f)));
+            out.push((AnalysisKind::FourThd, four::thd_table(&f)));
+        }
     }
     if out.is_empty() {
         return Err(SimError::NoAnalysis);

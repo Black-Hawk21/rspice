@@ -46,6 +46,8 @@ pub fn local_bounds(device: &Device) -> ((f32, f32), (f32, f32)) {
     match device {
         Device::Ground => ((-1.0, -0.2), (1.0, 1.4)),
         Device::Vsource { .. } | Device::Isource { .. } => ((-1.3, -2.0), (1.3, 2.0)),
+        Device::Bjt { .. } => ((-2.0, -2.0), (0.5, 2.0)),
+        Device::Mosfet { .. } => ((-2.0, -2.0), (1.0, 2.0)),
         _ => ((-0.8, -2.0), (0.8, 2.0)),
     }
 }
@@ -152,6 +154,8 @@ pub fn value_summary(device: &Device) -> String {
         }
         Device::Vsource { source } | Device::Isource { source } => source_summary(source),
         Device::Ground => String::new(),
+        Device::Diode { model } | Device::Bjt { model, .. } => model.name.clone(),
+        Device::Mosfet { model, w, l, .. } => format!("{} {}/{}", model.name, w, l),
     }
 }
 
@@ -303,6 +307,25 @@ impl Document {
         }
     }
 
+    /// After the model of component `i` was edited, give every other part
+    /// using the same model name the same parameters, so a model is edited
+    /// in one place like a library entry.
+    pub fn sync_model(&mut self, i: usize) {
+        let Some(model) = self.sch.components[i].device.model().cloned() else {
+            return;
+        };
+        let kind = self.sch.components[i].device.model_type();
+        for (k, c) in self.sch.components.iter_mut().enumerate() {
+            if k != i && c.device.model_type() == kind {
+                if let Some(m) = c.device.model_mut() {
+                    if m.name.trim().eq_ignore_ascii_case(model.name.trim()) {
+                        m.params = model.params.clone();
+                    }
+                }
+            }
+        }
+    }
+
     pub fn rotate_selected(&mut self) {
         if let Some(Selection::Component(i)) = self.selection {
             let c = &mut self.sch.components[i];
@@ -439,6 +462,28 @@ mod tests {
         let before = export(&d.sch).connectivity.component_nets;
         d.move_selected(Pt::new(3, 1), &attached);
         assert_eq!(export(&d.sch).connectivity.component_nets, before);
+    }
+
+    #[test]
+    fn transistors_place_and_share_models() {
+        let mut d = Document::new(Schematic::default());
+        let q1 = d.place('q', Pt::new(0, 0), 0);
+        let q2 = d.place('q', Pt::new(10, 0), 0);
+        let m1 = d.place('m', Pt::new(20, 0), 0);
+        assert_eq!(d.sch.components[q2].name, "Q2");
+        assert_eq!(d.sch.components[m1].name, "M1");
+        assert_eq!(d.sch.components[m1].pins().len(), 4);
+        d.sch.components[q1].device.model_mut().unwrap().params[1].1 = "42".into();
+        d.sync_model(q1);
+        assert_eq!(
+            d.sch.components[q2].device.model().unwrap().params[1].1,
+            "42"
+        );
+        // Hit testing covers the base lead.
+        assert_eq!(
+            hit_test(&d.sch, gp(-1.5, 0.1)),
+            Some(Selection::Component(q1))
+        );
     }
 
     #[test]

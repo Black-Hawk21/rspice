@@ -1,0 +1,239 @@
+{
+  "version": 1,
+  "title": "NPN switch driven through a base resistor, with junction capacitance and transit times",
+  "components": [
+    {
+      "name": "VCC",
+      "pos": {
+        "x": 0,
+        "y": 0
+      },
+      "rotation": 0,
+      "kind": "vsource",
+      "source": {
+        "type": "dc",
+        "value": "5"
+      }
+    },
+    {
+      "name": "V1",
+      "pos": {
+        "x": 6,
+        "y": 4
+      },
+      "rotation": 0,
+      "kind": "vsource",
+      "source": {
+        "type": "pulse",
+        "v1": "0",
+        "v2": "5",
+        "td": "100n",
+        "tr": "5n",
+        "tf": "5n",
+        "pw": "1u",
+        "per": "2u"
+      }
+    },
+    {
+      "name": "RB",
+      "pos": {
+        "x": 14,
+        "y": 0
+      },
+      "rotation": 3,
+      "kind": "resistor",
+      "value": "4.7k"
+    },
+    {
+      "name": "RC",
+      "pos": {
+        "x": 20,
+        "y": -6
+      },
+      "rotation": 0,
+      "kind": "resistor",
+      "value": "1k"
+    },
+    {
+      "name": "Q1",
+      "pos": {
+        "x": 20,
+        "y": 0
+      },
+      "rotation": 0,
+      "kind": "bjt",
+      "pnp": false,
+      "model": {
+        "name": "qn",
+        "params": [
+          [
+            "IS",
+            "1e-15"
+          ],
+          [
+            "BF",
+            "100"
+          ],
+          [
+            "BR",
+            "2"
+          ],
+          [
+            "VAF",
+            "80"
+          ],
+          [
+            "CJE",
+            "2p"
+          ],
+          [
+            "CJC",
+            "1.5p"
+          ],
+          [
+            "TF",
+            "0.3n"
+          ],
+          [
+            "TR",
+            "20n"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "",
+      "pos": {
+        "x": 0,
+        "y": 2
+      },
+      "rotation": 0,
+      "kind": "ground"
+    },
+    {
+      "name": "",
+      "pos": {
+        "x": 6,
+        "y": 6
+      },
+      "rotation": 0,
+      "kind": "ground"
+    },
+    {
+      "name": "",
+      "pos": {
+        "x": 20,
+        "y": 2
+      },
+      "rotation": 0,
+      "kind": "ground"
+    }
+  ],
+  "wires": [
+    {
+      "a": {
+        "x": 6,
+        "y": 2
+      },
+      "b": {
+        "x": 6,
+        "y": 0
+      }
+    },
+    {
+      "a": {
+        "x": 6,
+        "y": 0
+      },
+      "b": {
+        "x": 12,
+        "y": 0
+      }
+    },
+    {
+      "a": {
+        "x": 16,
+        "y": 0
+      },
+      "b": {
+        "x": 18,
+        "y": 0
+      }
+    },
+    {
+      "a": {
+        "x": 20,
+        "y": -4
+      },
+      "b": {
+        "x": 20,
+        "y": -2
+      }
+    },
+    {
+      "a": {
+        "x": 0,
+        "y": -2
+      },
+      "b": {
+        "x": 0,
+        "y": -10
+      }
+    },
+    {
+      "a": {
+        "x": 0,
+        "y": -10
+      },
+      "b": {
+        "x": 20,
+        "y": -10
+      }
+    },
+    {
+      "a": {
+        "x": 20,
+        "y": -10
+      },
+      "b": {
+        "x": 20,
+        "y": -8
+      }
+    }
+  ],
+  "labels": [
+    {
+      "pos": {
+        "x": 10,
+        "y": -10
+      },
+      "name": "vcc"
+    },
+    {
+      "pos": {
+        "x": 6,
+        "y": 0
+      },
+      "name": "in"
+    },
+    {
+      "pos": {
+        "x": 17,
+        "y": 0
+      },
+      "name": "b"
+    },
+    {
+      "pos": {
+        "x": 20,
+        "y": -3
+      },
+      "name": "c"
+    }
+  ],
+  "tran": {
+    "tstep": "0.2n",
+    "tstop": "2.5u",
+    "uic": false
+  }
+}

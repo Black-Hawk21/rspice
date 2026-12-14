@@ -10,6 +10,11 @@
 
 pub mod analysis;
 pub mod circuit;
+pub mod complex;
+pub mod devices;
+pub mod expr;
+pub mod frontend;
+pub mod generate;
 pub mod linalg;
 pub mod netlist;
 pub mod units;

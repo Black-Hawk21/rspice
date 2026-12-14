@@ -9,9 +9,13 @@ use crate::symbols;
 use eframe::egui::{
     self, Align2, Color32, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, Vec2,
 };
+use rspice::analysis::tran::TranStats;
 use rspice::analysis::Waveforms;
 use rspice_schematic::value::parse_spice_number;
-use rspice_schematic::{export, Device, Export, Pt, Schematic, Severity, Source, Subject};
+use rspice_schematic::{
+    export, Device, Export, IntegrationMethod, Model, Pt, Schematic, Severity, Source, Subject,
+    BJT_PARAMS, BSIM3_PARAMS, DIODE_PARAMS, MOS_PARAMS,
+};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
@@ -25,7 +29,7 @@ const WARNING: Color32 = Color32::from_rgb(255, 165, 60);
 const LABEL: Color32 = Color32::from_rgb(110, 200, 255);
 const TEXT: Color32 = Color32::from_rgb(170, 170, 180);
 
-pub const EXAMPLES: [(&str, &str); 4] = [
+pub const EXAMPLES: [(&str, &str); 8] = [
     (
         "RC step response",
         include_str!("../../schematic/examples/rc_step.rsch"),
@@ -42,15 +46,37 @@ pub const EXAMPLES: [(&str, &str); 4] = [
         "LC tank (UIC)",
         include_str!("../../schematic/examples/lc_tank_uic.rsch"),
     ),
+    (
+        "Diode rectifier",
+        include_str!("../../schematic/examples/diode_rectifier.rsch"),
+    ),
+    (
+        "BJT switch",
+        include_str!("../../schematic/examples/bjt_switch.rsch"),
+    ),
+    (
+        "CMOS inverter",
+        include_str!("../../schematic/examples/cmos_inverter_step.rsch"),
+    ),
+    (
+        "BSIM3 CMOS inverter",
+        include_str!("../../schematic/examples/bsim3_inverter_step.rsch"),
+    ),
 ];
 
-const PARTS: [(char, &str, &str); 6] = [
-    ('r', "Resistor", "R"),
-    ('c', "Capacitor", "C"),
-    ('l', "Inductor", "L"),
-    ('v', "Voltage source", "V"),
-    ('i', "Current source", "I"),
-    ('g', "Ground", "G"),
+/// (part code, tool bar name, shortcut text, key, with Shift)
+const PARTS: [(char, &str, &str, Key, bool); 11] = [
+    ('r', "Resistor", "R", Key::R, false),
+    ('c', "Capacitor", "C", Key::C, false),
+    ('l', "Inductor", "L", Key::L, false),
+    ('v', "Voltage source", "V", Key::V, false),
+    ('i', "Current source", "I", Key::I, false),
+    ('g', "Ground", "G", Key::G, false),
+    ('d', "Diode", "D", Key::D, false),
+    ('q', "NPN", "Q", Key::Q, false),
+    ('p', "PNP", "Shift+Q", Key::Q, true),
+    ('n', "NMOS", "M", Key::M, false),
+    ('m', "PMOS", "Shift+M", Key::M, true),
 ];
 
 /// Canvas view: grid point at the centre and pixels per grid unit.
@@ -82,7 +108,7 @@ struct Drag {
 
 enum SimState {
     Idle,
-    Running(Receiver<Result<Waveforms, String>>),
+    Running(Receiver<Result<(Waveforms, TranStats), String>>),
 }
 
 #[derive(Clone)]
@@ -135,7 +161,7 @@ impl App {
             results: None,
             sim_error: None,
             shown: BTreeSet::new(),
-            status: "Pick a part from the tool bar (or press R, C, L, V, I, G), then click on the sheet.".into(),
+            status: "Pick a part from the tool bar (or press its key: R, C, L, V, I, G, D, Q, M), then click on the sheet.".into(),
             pending: None,
             allow_close: false,
             focus_name: false,
@@ -281,10 +307,13 @@ impl App {
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            // Exactly what `rspice deck.cir` does.
+            // What `rspice deck.cir` does (the deck's only analysis is
+            // .tran), keeping the step counts for the status line.
             let result = rspice::netlist::parse(&text)
                 .map_err(|e| format!("netlist {}", e))
-                .and_then(|c| rspice::analysis::run(&c).map_err(|e| e.to_string()));
+                .and_then(|c| {
+                    rspice::analysis::tran::transient_with_stats(&c).map_err(|e| e.to_string())
+                });
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -299,10 +328,13 @@ impl App {
         let Ok(result) = rx.try_recv() else { return };
         self.sim = SimState::Idle;
         match result {
-            Ok(w) => {
+            Ok((w, stats)) => {
+                let rejected = stats.rejected_lte + stats.rejected_newton;
                 self.status = format!(
-                    "Simulation done: {} time points, {} signals.",
+                    "Simulation done: {} time points ({} steps redone, highest order {}), {} signals.",
                     w.time.len(),
+                    rejected,
+                    stats.max_order,
                     w.names.len()
                 );
                 // Keep the user's choice of signals where it still applies;
@@ -376,9 +408,18 @@ impl App {
             return;
         }
         let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
-        for (letter, _, _) in PARTS {
-            let k = Key::from_name(&letter.to_ascii_uppercase().to_string()).unwrap();
-            if key(k) {
+        // Shifted shortcuts first, in case a plain one also matches Shift.
+        let ordered = PARTS
+            .iter()
+            .filter(|p| p.4)
+            .chain(PARTS.iter().filter(|p| !p.4));
+        for &(letter, _, _, k, shift) in ordered {
+            let mods = if shift {
+                Modifiers::SHIFT
+            } else {
+                Modifiers::NONE
+            };
+            if ctx.input_mut(|i| i.consume_key(mods, k)) {
                 self.set_tool(Tool::Place(letter));
             }
         }
@@ -497,7 +538,7 @@ impl App {
             ui.selectable_value(&mut tool, Tool::Wire, "Wire (W)");
             ui.selectable_value(&mut tool, Tool::Label, "Net label (N)");
             ui.separator();
-            for (letter, name, key) in PARTS {
+            for (letter, name, key, _, _) in PARTS {
                 ui.selectable_value(
                     &mut tool,
                     Tool::Place(letter),
@@ -568,6 +609,31 @@ impl App {
                     ui.label("Stop time");
                     number_edit(ui, &mut s.tran.tstop, false);
                     ui.end_row();
+                    ui.label("Max step")
+                        .on_hover_text("TMAX: the time step adapts to the waveform but never exceeds this. Empty: the smaller of the time step and stop time / 50.");
+                    number_edit(ui, &mut s.tran.tmax, true);
+                    ui.end_row();
+                    ui.label("Integration");
+                    egui::ComboBox::from_id_salt("method")
+                        .selected_text(match s.tran.method {
+                            IntegrationMethod::Trap => "Trapezoidal",
+                            IntegrationMethod::Gear => "Gear",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut s.tran.method, IntegrationMethod::Trap, "Trapezoidal");
+                            ui.selectable_value(&mut s.tran.method, IntegrationMethod::Gear, "Gear");
+                        });
+                    ui.end_row();
+                    if s.tran.method == IntegrationMethod::Gear {
+                        ui.label("Max order")
+                            .on_hover_text("Highest Gear order. Orders above 2 take fewer steps on smooth waveforms; the simulator stays at 2 on oscillations.");
+                        ui.add(egui::DragValue::new(&mut s.tran.maxord).range(1..=6));
+                        ui.end_row();
+                    }
+                    ui.label("Rel. tolerance")
+                        .on_hover_text("RELTOL: accuracy of the time-step control and Newton iterations. Empty: 1e-3.");
+                    number_edit(ui, &mut s.tran.reltol, true);
+                    ui.end_row();
                 });
                 ui.checkbox(&mut s.tran.uic, "Use initial conditions (UIC)");
             });
@@ -617,9 +683,110 @@ impl App {
                         ui.end_row();
                     }
                 }
-                Device::Ground => {}
+                Device::Bjt { pnp, model } => {
+                    ui.label("Type");
+                    let mut p = *pnp;
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut p, false, "NPN");
+                        ui.selectable_value(&mut p, true, "PNP");
+                    });
+                    if p != *pnp {
+                        *pnp = p;
+                        *model = Model::default_bjt(p);
+                    }
+                    ui.end_row();
+                }
+                Device::Mosfet { pmos, w, l, model } => {
+                    ui.label("Type");
+                    let mut p = *pmos;
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut p, false, "NMOS");
+                        ui.selectable_value(&mut p, true, "PMOS");
+                    });
+                    let bsim3 = model.is_bsim3();
+                    if p != *pmos {
+                        *pmos = p;
+                        *model = if bsim3 {
+                            Model::default_bsim3(p)
+                        } else {
+                            Model::default_mos(p)
+                        };
+                    }
+                    ui.end_row();
+                    ui.label("Model");
+                    let mut b = bsim3;
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut b, false, "Level 1");
+                        ui.selectable_value(&mut b, true, "BSIM3");
+                    })
+                    .response
+                    .on_hover_text("Level 1 (Shichman-Hodges) or BSIM3v3.3 (LEVEL=49)");
+                    if b != bsim3 {
+                        *model = if b {
+                            Model::default_bsim3(*pmos)
+                        } else {
+                            Model::default_mos(*pmos)
+                        };
+                    }
+                    ui.end_row();
+                    ui.label("W");
+                    number_edit(ui, w, false);
+                    ui.end_row();
+                    ui.label("L");
+                    number_edit(ui, l, false);
+                    ui.end_row();
+                }
+                Device::Ground | Device::Diode { .. } => {}
             }
         });
+        if comp.device.model().is_some() {
+            let known: &[&str] = match comp.device {
+                Device::Diode { .. } => DIODE_PARAMS,
+                Device::Bjt { .. } => BJT_PARAMS,
+                Device::Mosfet { ref model, .. } if model.is_bsim3() => BSIM3_PARAMS,
+                _ => MOS_PARAMS,
+            };
+            let kind = comp.device.model_type().unwrap_or("");
+            let model = comp.device.model_mut().unwrap();
+            let before = model.clone();
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.strong(format!(".model ({})", kind));
+                ui.text_edit_singleline(&mut model.name);
+            });
+            let mut remove = None;
+            for (k, (name, value)) in model.params.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(name).desired_width(70.0));
+                    number_edit(ui, value, false);
+                    if ui.small_button("x").clicked() {
+                        remove = Some(k);
+                    }
+                });
+            }
+            if let Some(k) = remove {
+                model.params.remove(k);
+            }
+            let missing: Vec<&str> = known
+                .iter()
+                .copied()
+                .filter(|p| !model.params.iter().any(|(n, _)| n.eq_ignore_ascii_case(p)))
+                .collect();
+            egui::ComboBox::from_id_salt("addparam")
+                .selected_text("+ parameter")
+                .show_ui(ui, |ui| {
+                    for p in missing {
+                        if ui.selectable_label(false, p).clicked() {
+                            model.params.push((p.to_string(), String::new()));
+                        }
+                    }
+                });
+            ui.small("Parts that use the same model name share these parameters.");
+            if *model != before {
+                self.doc.sync_model(i);
+            }
+        }
+        let comp = &mut self.doc.sch.components[i];
         if let Device::Vsource {
             source: Source::Pwl { points },
         }
@@ -635,7 +802,7 @@ impl App {
                 for (k, (t, v)) in points.iter_mut().enumerate() {
                     number_edit(ui, t, false);
                     number_edit(ui, v, false);
-                    if ui.small_button("✕").clicked() {
+                    if ui.small_button("x").clicked() {
                         remove = Some(k);
                     }
                     ui.end_row();
@@ -932,7 +1099,7 @@ impl App {
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                "Empty sheet.\nPick a part (R, C, L, V, I, G) and click to place it,\nthen draw wires (W) between the pin ends.\nFile > Open example shows finished circuits.",
+                "Empty sheet.\nPick a part (R, C, L, V, I, G, D, Q, M) and click to place it,\nthen draw wires (W) between the pin ends.\nFile > Open example shows finished circuits.",
                 FontId::proportional(16.0),
                 TEXT,
             );
@@ -1014,7 +1181,7 @@ impl App {
             if c.device != Device::Ground {
                 let vertical = c.rotation % 2 == 0;
                 let off = match c.device {
-                    Device::Vsource { .. } | Device::Isource { .. } => 1.7,
+                    Device::Vsource { .. } | Device::Isource { .. } | Device::Mosfet { .. } => 1.7,
                     _ => 1.3,
                 };
                 let (name_at, value_at, anchors) = if vertical {
@@ -1335,8 +1502,12 @@ pub fn eng(x: f64) -> String {
 }
 
 const HELP: &str = "\
-Parts: R C L V I and G (ground). Press the key or use the tool bar, click to
-place, Space to rotate before or after placing.
+Parts: R C L V I, G (ground), D (diode), Q / Shift+Q (NPN / PNP) and
+M / Shift+M (NMOS / PMOS). Press the key or use the tool bar, click to
+place, Space to rotate before or after placing. Transistor pins: collector or
+drain on top (emitter / source on top for PNP / PMOS), base or gate on the
+left, MOSFET bulk on the right. Their .model parameters are edited in the
+side panel.
 
 Wires (W): click a start point, then click corners; a wire ends when it reaches
 a pin or another wire, or on right-click / Esc. Space flips which way the corner
