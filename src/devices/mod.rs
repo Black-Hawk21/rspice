@@ -78,6 +78,8 @@ pub enum ModelType {
     Vdmos,
     /// Lossy transmission line (`O`).
     Ltra,
+    /// Uniform distributed RC line (`U`).
+    Urc,
 }
 
 impl ModelType {
@@ -94,6 +96,7 @@ impl ModelType {
             "csw" => ModelType::Csw,
             "vdmos" | "vdmosn" | "vdmosp" => ModelType::Vdmos,
             "ltra" => ModelType::Ltra,
+            "urc" => ModelType::Urc,
             _ => return None,
         })
     }

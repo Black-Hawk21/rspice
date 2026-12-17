@@ -398,6 +398,9 @@ pub struct SimOptions {
     /// Interpolate `.tran` output onto the TSTEP grid instead of reporting
     /// every accepted time point.
     pub interp: bool,
+    /// Merge time points of the lossy lines' history whose waveforms lie on
+    /// a straight line (ngspice's `trytocompact`).
+    pub try_to_compact: bool,
     /// Linear solver for the MNA equations: sparse LU (the default) or the
     /// original dense LU (`.options dense`).
     pub solver: crate::linalg::Solver,
@@ -433,6 +436,7 @@ impl Default for SimOptions {
             maxord: 2,
             xmu: 0.5,
             interp: false,
+            try_to_compact: false,
             solver: crate::linalg::Solver::Sparse,
             temp: crate::devices::TNOM,
             tnom: crate::devices::TNOM,

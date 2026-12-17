@@ -1,4 +1,4 @@
-//! Junction diode (SPICE level 1): `Dname anode cathode model [area]`.
+//! Junction diode (SPICE level 1): `Dname anode cathode model [area] [m=]`.
 //! The series resistance RS is a linear resistor from the anode to an
 //! internal node, added by the netlist parser.
 
@@ -117,7 +117,12 @@ impl DiodeModel {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Diode {
     pub model: DiodeModel,
+    /// Area factor, including the multiplier: AREA times M, as ngspice
+    /// multiplies them at setup.
     pub area: f64,
+    /// Parallel multiplier `M=`. Only the breakdown current IBV (per
+    /// diode, not per area) and the flicker noise need it on its own.
+    pub m: f64,
     /// Thermal voltage at the device temperature.
     pub vt: f64,
     /// Voltage where the breakdown exponential is anchored (ngspice's
@@ -140,6 +145,7 @@ impl Diode {
         Diode {
             model,
             area,
+            m: 1.0,
             vt: 0.0,
             xbv: None,
             quiet: false,
@@ -170,7 +176,7 @@ impl Diode {
         let is = m.is * self.area;
         let xbv = nom.bv.map(|bv| {
             let tbv = bv - nom.tcv * dt;
-            let cbv = nom.ibv;
+            let cbv = nom.ibv * self.m;
             let nvt = nom.nbv * vt;
             if cbv < is * tbv / vt {
                 return tbv;
@@ -189,6 +195,7 @@ impl Diode {
         Diode {
             model: m,
             area: self.area,
+            m: self.m,
             vt,
             xbv,
             quiet: self.quiet,
@@ -251,7 +258,7 @@ impl Diode {
         let m = &self.model;
         vec![
             NoiseSource::shot("id", 0, 1, id),
-            NoiseSource::flicker(0, 1, m.kf, m.af, id, 1.0),
+            NoiseSource::flicker(0, 1, m.kf, m.af, id / self.m, 1.0 / self.m),
         ]
     }
 

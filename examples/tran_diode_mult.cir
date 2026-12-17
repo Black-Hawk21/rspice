@@ -1,0 +1,11 @@
+Diode parallel multiplier M= with area, series resistance, transit time and breakdown
+V1 in 0 PULSE(-8 5 2n 2n 2n 40n 100n)
+Rs in a 200
+D1 a k dm area=2 m=3
+Rk k 0 50
+D2 0 z dz m=4
+Rz in z 1k
+.model dm d(is=1e-14 n=1.05 rs=12 cjo=2p vj=0.8 m=0.45 tt=1n bv=30)
+.model dz d(is=1e-15 rs=5 cjo=5p bv=3.3 ibv=2m)
+.tran 0.1n 100n
+.end

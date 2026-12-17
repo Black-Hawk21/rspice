@@ -52,6 +52,13 @@ pub struct LtraLine {
     pub step_limit: bool,
     /// `TRUNCDONTCUT`: no step limit from the RLC impulse responses.
     pub trunc_dont_cut: bool,
+    /// `FULLCONTROL` or `HALFCONTROL`: shorten steps whose estimated
+    /// convolution error is above tolerance (off by default, as in
+    /// ngspice; see [`Lines::step_limit`]).
+    pub lte_control: bool,
+    /// `TRUNCNR`: with that control, look for the step with
+    /// Newton-Raphson iterations instead of halving the limit.
+    pub trunc_nr: bool,
     pub interp: Interp,
     /// Initial conditions with UIC: v1, i1, v2, i2.
     pub ic: [f64; 4],
@@ -125,6 +132,8 @@ impl LtraLine {
             st_abstol: circuit_abstol,
             step_limit: true,
             trunc_dont_cut: false,
+            lte_control: false,
+            trunc_nr: false,
             interp: Interp::Quadratic,
             ic: [0.0; 4],
             admit: 0.0,
@@ -197,6 +206,11 @@ impl LtraLine {
                 };
             }
         }
+    }
+
+    /// Whether slopes `p` and `q` differ by more than REL and ABS allow.
+    fn bends(&self, p: f64, q: f64) -> bool {
+        (p - q).abs() >= self.reltol * p.abs().max(q.abs()) + self.abstol
     }
 
     /// The step beyond which h2 is no longer straight enough (ngspice
@@ -303,6 +317,14 @@ fn rlc_h2(time: f64, t: f64, alpha: f64, beta: f64) -> f64 {
         0.0
     };
     alpha * alpha * t * (-beta * time).exp() * bess_i1_over_x(arg)
+}
+
+/// Integral of the RLC h3' from TD to `time` (`LTRArlcH3dashIntFunc`).
+fn rlc_h3_int(time: f64, t: f64, beta: f64) -> f64 {
+    if time <= t || beta == 0.0 {
+        return 0.0;
+    }
+    (-beta * time).exp() * bess_i0(beta * (time * time - t * t).sqrt()) - (-beta * t).exp()
 }
 
 /// Whether three points lie close enough to a straight line
@@ -516,7 +538,10 @@ fn rc_coeffs(line: &LtraLine, t: f64, times: &[f64]) -> Coeffs {
     }
 }
 
-/// `LTRArlcCoeffsSetup` (chop tolerance 0).
+/// `LTRArlcCoeffsSetup`, without its chopping of the impulse responses:
+/// ngspice drops the rest of the history at the first coefficient that is
+/// not above its tolerance, and with the default tolerance of zero that is
+/// any coefficient that happens to round to exactly 0.
 fn rlc_coeffs(line: &LtraLine, t: f64, times: &[f64]) -> Coeffs {
     let n = times.len();
     let idx = n - 1;
@@ -584,8 +609,7 @@ fn rlc_coeffs(line: &LtraLine, t: f64, times: &[f64]) -> Coeffs {
     };
     let (mut h2_first, mut h3_first) = (0.0, 0.0);
     let (mut h2lo1, mut h2hi1, mut h2d1) = (0.0, 0.0, 0.0);
-    let (mut h3lo1, mut h3hi1, mut h3d1) = (0.0, 0.0, 0.0);
-    let (mut h2rel, mut h3rel) = (0.0, 0.0);
+    let (mut h3hi1, mut h3d1) = (0.0, 0.0);
     if aux != 0 {
         let lolimit1 = tt;
         let hilimit1 = t - times[aux];
@@ -598,12 +622,9 @@ fn rlc_coeffs(line: &LtraLine, t: f64, times: &[f64]) -> Coeffs {
             lolimit1, hilimit1, lolimit1, h2lo1, h2hi1, lolimit1, hilimit1,
         ) / delta1;
         h2_first = h2d1;
-        h2rel = (0.0 * h2d1).abs();
-        h3lo1 = 0.0;
         h3hi1 = h3val(hilimit1, expterm, arg);
-        h3d1 = intlin(lolimit1, hilimit1, h3lo1, h3hi1, lolimit1, hilimit1) / delta1;
+        h3d1 = intlin(lolimit1, hilimit1, 0.0, h3hi1, lolimit1, hilimit1) / delta1;
         h3_first = h3d1;
-        h3rel = (h3d1 * 0.0).abs();
     }
     let mut lolimit1 = 0.0;
     let mut hilimit1 = t - times[idx];
@@ -612,55 +633,34 @@ fn rlc_coeffs(line: &LtraLine, t: f64, times: &[f64]) -> Coeffs {
     let mut h1hi1 = h1val(hilimit1, expterm);
     let mut h1d1 = h1hi1 / delta1;
     let h1_first = h1d1;
-    let h1rel = 0.0;
-    let (mut doh1, mut doh2, mut doh3) = (true, true, true);
     for i in (1..=idx).rev() {
-        let (lolimit2, hilimit2);
-        if doh1 || doh2 || doh3 {
-            lolimit2 = lolimit1;
-            hilimit2 = hilimit1;
-            lolimit1 = hilimit2;
-            hilimit1 = t - times[i - 1];
-            delta1 = times[i] - times[i - 1];
-            expterm = (-beta * hilimit1).exp();
-        } else {
-            lolimit2 = lolimit1;
-            hilimit2 = hilimit1;
-        }
-        if doh1 {
-            let h1lo1 = h1hi1;
-            h1hi1 = h1val(hilimit1, expterm);
-            let prev = h1d1;
-            h1d1 = (h1hi1 - h1lo1) / delta1;
-            h1[i] = h1d1 - prev;
-            if h1[i].abs() <= h1rel {
-                doh1 = false;
-            }
-        }
+        let (lolimit2, hilimit2) = (lolimit1, hilimit1);
+        lolimit1 = hilimit2;
+        hilimit1 = t - times[i - 1];
+        delta1 = times[i] - times[i - 1];
+        expterm = (-beta * hilimit1).exp();
+        let (h1lo1, h1d2) = (h1hi1, h1d1);
+        h1hi1 = h1val(hilimit1, expterm);
+        h1d1 = (h1hi1 - h1lo1) / delta1;
+        h1[i] = h1d1 - h1d2;
         if i <= aux {
-            let arg = if doh2 || doh3 { bessarg(hilimit1) } else { 0.0 };
-            if doh2 {
-                let (h2lo2, h2hi2, h2d2) = (h2lo1, h2hi1, h2d1);
-                h2lo1 = h2hi2;
-                h2hi1 = h2val(hilimit1, expterm, arg);
-                h2d1 = twice_intlin(
-                    lolimit1, hilimit1, lolimit1, h2lo1, h2hi1, lolimit1, hilimit1,
-                ) / delta1;
-                h2[i] = h2d1 - h2d2 + intlin(lolimit2, hilimit2, h2lo2, h2hi2, lolimit2, hilimit2);
-                if h2[i].abs() <= h2rel {
-                    doh2 = false;
-                }
-            }
-            if doh3 {
-                let (_, h3hi2, h3d2) = (h3lo1, h3hi1, h3d1);
-                h3lo1 = h3hi2;
-                h3hi1 = h3val(hilimit1, expterm, arg);
-                h3d1 = intlin(lolimit1, hilimit1, h3lo1, h3hi1, lolimit1, hilimit1) / delta1;
-                h3[i] = h3d1 - h3d2;
-                if h3[i].abs() <= h3rel {
-                    doh3 = false;
-                }
-            }
+            let arg = bessarg(hilimit1);
+            let (h2lo2, h2hi2, h2d2) = (h2lo1, h2hi1, h2d1);
+            h2lo1 = h2hi2;
+            h2hi1 = h2val(hilimit1, expterm, arg);
+            h2d1 = twice_intlin(
+                lolimit1, hilimit1, lolimit1, h2lo1, h2hi1, lolimit1, hilimit1,
+            ) / delta1;
+            // h2 starts at TD, inside the interval newer than point `aux`.
+            // ngspice has this limit commented out and counts the whole
+            // interval, which makes its result jump by up to h2(TD) times
+            // the step when a point is TD old.
+            let from = if i == aux { tt } else { lolimit2 };
+            h2[i] = h2d1 - h2d2 + intlin(from, hilimit2, h2lo2, h2hi2, from, hilimit2);
+            let (h3lo, h3d2) = (h3hi1, h3d1);
+            h3hi1 = h3val(hilimit1, expterm, arg);
+            h3d1 = intlin(lolimit1, hilimit1, h3lo, h3hi1, lolimit1, hilimit1) / delta1;
+            h3[i] = h3d1 - h3d2;
         }
     }
     Coeffs {
@@ -685,6 +685,39 @@ pub(super) struct LineState {
     v2: Vec<f64>,
     i2: Vec<f64>,
     init: [f64; 4],
+    /// `trytocompact`: one window for each of v1, i1, v2, i2.
+    windows: [Window; 4],
+}
+
+/// Which lines from the last kept point pass within tolerance of every
+/// point dropped since, as a range of slopes.
+#[derive(Debug, Clone, Copy)]
+struct Window {
+    lo: f64,
+    hi: f64,
+    /// Largest magnitude the waveform has reached, for the tolerance.
+    peak: f64,
+}
+
+impl Window {
+    const OPEN: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
+
+    /// Narrow the window for dropping the middle one of three points
+    /// `(t, w)`; whether the line from the first to the last passes.
+    fn drop_middle(&mut self, t: [f64; 3], w: [f64; 3], reltol: f64, abstol: f64) -> bool {
+        self.peak = w.iter().fold(self.peak, |m, v| m.max(v.abs()));
+        let tol = reltol * self.peak + abstol;
+        let dt = t[1] - t[0];
+        self.lo = self.lo.max((w[1] - tol - w[0]) / dt);
+        self.hi = self.hi.min((w[1] + tol - w[0]) / dt);
+        let slope = (w[2] - w[0]) / (t[2] - t[0]);
+        self.lo <= slope && slope <= self.hi
+    }
+
+    /// Start again from a newly kept point.
+    fn reset(&mut self) {
+        (self.lo, self.hi) = Window::OPEN;
+    }
 }
 
 /// Accepted time points (ngspice's `CKTtimePoints`) and the lines.
@@ -726,6 +759,12 @@ impl Lines {
     /// The lines at the start of a transient: the starting point `x` is
     /// time point 0; with UIC the waveforms start from the `IC=` values.
     pub fn start(c: &Circuit, layout: &Layout, x: &[f64], uic: bool) -> Lines {
+        // RG lines have no history, but their waveforms count when ngspice
+        // decides whether to merge time points.
+        let keep_rg = c.options.try_to_compact
+            && c.elements.iter().any(
+                |e| matches!(&e.kind, ElementKind::Ltra { line, .. } if line.case != LtraCase::Rg),
+            );
         let mut lines = Vec::new();
         for (idx, e) in c.elements.iter().enumerate() {
             if let ElementKind::Ltra {
@@ -735,7 +774,7 @@ impl Lines {
                 ..
             } = e.kind
             {
-                if line.case == LtraCase::Rg {
+                if line.case == LtraCase::Rg && !keep_rg {
                     continue;
                 }
                 let (v1, i1) = port_values(c, layout, idx, x);
@@ -749,6 +788,11 @@ impl Lines {
                     v2: vec![v2],
                     i2: vec![i2],
                     init,
+                    windows: [Window {
+                        lo: Window::OPEN.0,
+                        hi: Window::OPEN.1,
+                        peak: 0.0,
+                    }; 4],
                 });
             }
         }
@@ -905,24 +949,165 @@ impl Lines {
         StepTerms { entries, inputs }
     }
 
-    /// Step limit (`LTRAtrunc` with its defaults): TD for LC and RLC lines
-    /// unless NOSTEPLIMIT, and the RLC lines' safe step.
-    pub fn step_limit(&self, c: &Circuit) -> f64 {
-        let mut limit = f64::INFINITY;
+    /// Whether any line checks its convolution error (FULLCONTROL or
+    /// HALFCONTROL).
+    pub fn lte_control(&self, c: &Circuit) -> bool {
+        self.lines.iter().any(|s| line_of(c, s.e1).0.lte_control)
+    }
+
+    /// Step limit (`LTRAtrunc`) after the trial step to `t` with solution
+    /// `x`: TD for LC and RLC lines unless NOSTEPLIMIT, and the RLC lines'
+    /// safe step. With FULLCONTROL or HALFCONTROL (the same in ngspice 42),
+    /// an RLC line whose estimated convolution error exceeds the tolerance
+    /// then halves the limit found so far, or with TRUNCNR solves for the
+    /// step that meets the tolerance. `limit` is the limit of the devices
+    /// ngspice asks before the lines and `inputs` the ports' right-hand
+    /// sides (see [`Lines::step`]).
+    ///
+    /// ngspice 42 has this code but does not register the two flags, so
+    /// there it cannot be turned on from a deck.
+    pub fn step_limit(
+        &self,
+        c: &Circuit,
+        layout: &Layout,
+        x: &[f64],
+        t: f64,
+        inputs: &[(usize, f64)],
+        mut limit: f64,
+    ) -> f64 {
+        let opt = &c.options;
+        let last = self.times.last().copied().unwrap_or(0.0);
+        // Counted over all the lines, as ngspice does.
+        let mut iterations = 0;
         for s in &self.lines {
             let (line, ..) = line_of(c, s.e1);
-            if matches!(line.case, LtraCase::Lc | LtraCase::Rlc) && line.step_limit {
+            let new = [
+                port_values(c, layout, s.e1, x),
+                port_values(c, layout, s.e2, x),
+            ];
+            // With NOSTEPLIMIT, TD still limits the step while a wave bends.
+            if matches!(line.case, LtraCase::Lc | LtraCase::Rlc)
+                && (line.step_limit || self.bending(line, s, new, t))
+            {
                 limit = limit.min(line.td);
             }
             if line.case == LtraCase::Rlc && !line.trunc_dont_cut {
                 limit = limit.min(line.max_safe_step);
             }
+            if !line.lte_control || line.case != LtraCase::Rlc {
+                continue;
+            }
+            let input: f64 = inputs
+                .iter()
+                .filter(|(e, _)| *e == s.e1 || *e == s.e2)
+                .map(|(_, v)| v.abs())
+                .sum();
+            let tol = opt.trtol * (opt.reltol * input + opt.abstol);
+            let error = |t: f64| self.rlc_error(line, s, new, t);
+            let mut y = error(t);
+            if y < tol {
+                continue;
+            }
+            if !line.trunc_nr {
+                limit *= 0.5;
+                continue;
+            }
+            let mut at = t;
+            loop {
+                let d = 0.01 * (at - last);
+                at += (tol - y) / ((error(at + d) - y) / d);
+                iterations += 1;
+                if iterations >= 2 {
+                    break;
+                }
+                y = error(at);
+            }
+            limit = limit.min(at - last);
         }
         limit
     }
 
+    /// Whether the slope of the wave leaving either port changes at the
+    /// last accepted point, seen from the trial point at `t` (`REL=`,
+    /// `ABS=`).
+    fn bending(&self, line: &LtraLine, s: &LineState, new: [(f64, f64); 2], t: f64) -> bool {
+        let n = self.times.len() - 1;
+        if n == 0 {
+            return false;
+        }
+        let (t1, t0) = (self.times[n], self.times[n - 1]);
+        let wave = |v: f64, i: f64| (v * line.admit + i) * line.atten;
+        [(new[0], &s.v1, &s.i1), (new[1], &s.v2, &s.i2)]
+            .into_iter()
+            .any(|((v, i), vs, is)| {
+                let mid = wave(vs[n], is[n]);
+                let d1 = (wave(v, i) - mid) / (t - t1);
+                let d0 = (mid - wave(vs[n - 1], is[n - 1])) / (t1 - t0);
+                line.bends(d1, d0)
+            })
+    }
+
+    /// Estimated error of an RLC line's convolutions at time `t`
+    /// (`LTRAlteCalculate`): second derivatives of the delayed waveforms
+    /// times the integrals of h2 and h3' over the interval TD ago. `new`
+    /// holds both ports' voltage and current at the trial point.
+    ///
+    /// ngspice also adds a term for the newest interval (and has only that
+    /// one for RC lines), but computes it as the difference of two equal
+    /// expressions: it is always zero, so RC lines are never controlled.
+    fn rlc_error(&self, line: &LtraLine, s: &LineState, new: [(f64, f64); 2], t: f64) -> f64 {
+        let (td, tp) = (line.td, &self.times);
+        if t <= td {
+            return 0.0;
+        }
+        let idx = tp.len() - 1;
+        // The last point at least TD ago, or the one before if exactly TD.
+        let k = (0..=idx).rev().find(|&i| t - tp[i] >= td).unwrap_or(0);
+        let k = if t - tp[k] == td {
+            k.saturating_sub(1)
+        } else {
+            k
+        };
+        let hi = t - tp[k];
+        let lo = td.max(tp[idx] - tp[k]);
+        let w = hi - lo;
+        let (a, b) = (
+            rlc_h2(lo, td, line.alpha, line.beta),
+            rlc_h2(hi, td, line.alpha, line.beta),
+        );
+        let h2 = 0.5 * (w * w * (2.0 * a + b) / 6.0) * (hi - td) - w * w * w * (3.0 * a + b) / 24.0;
+        let (a, b) = (rlc_h3_int(lo, td, line.beta), rlc_h3_int(hi, td, line.beta));
+        let h3 = 0.5 * (w * (a + b) / 2.0) * (hi - td) - w * w * (2.0 * a + b) / 6.0;
+        // Second divided difference around point k. The waveforms are flat
+        // before the first point, and end at the trial point.
+        let second = |wave: &[f64], newest: f64| {
+            let (t1, v1) = (tp[k], wave[k]);
+            let (t0, v0) = if k > 0 {
+                (tp[k - 1], wave[k - 1])
+            } else {
+                (t1, v1)
+            };
+            let (t2, v2) = if k < idx {
+                (tp[k + 1], wave[k + 1])
+            } else {
+                (t, newest)
+            };
+            let before = if t1 > t0 { (v1 - v0) / (t1 - t0) } else { 0.0 };
+            ((v2 - v1) / (t2 - t1) - before) / (t2 - t0)
+        };
+        let [(v1, i1), (v2, i2)] = new;
+        line.admit * h3.abs() * (second(&s.v1, v1).abs() + second(&s.v2, v2).abs())
+            + h2.abs() * (second(&s.i1, i1).abs() + second(&s.i2, i2).abs())
+    }
+
     /// Record the accepted point `t` (`LTRAaccept`) and return the
     /// breakpoints the lines ask for.
+    ///
+    /// With `.options trytocompact` points are then dropped where straight
+    /// lines between the others stay within COMPACTREL (of the waveform's
+    /// peak) and COMPACTABS of every dropped one. ngspice only tests each
+    /// new point against the last two (`LTRAstraightLineCheck`), so that a
+    /// slow bend passes every time and its error has no limit.
     pub fn accept(&mut self, c: &Circuit, layout: &Layout, x: &[f64], t: f64) -> Vec<f64> {
         if self.lines.is_empty() {
             return Vec::new();
@@ -932,6 +1117,9 @@ impl Lines {
         let tp = &self.times;
         let opt = &c.options;
         let mut breaks = Vec::new();
+        // `trytocompact`: whether the last point but one can be dropped,
+        // for every waveform of every line.
+        let mut straight = opt.try_to_compact && n >= 2;
         for s in &mut self.lines {
             let (line, ..) = line_of(c, s.e1);
             let (v1, i1) = port_values(c, layout, s.e1, x);
@@ -940,6 +1128,14 @@ impl Lines {
             s.i1.push(i1);
             s.v2.push(v2);
             s.i2.push(i2);
+            if opt.try_to_compact && n >= 2 {
+                let waves = [&s.v1, &s.i1, &s.v2, &s.i2];
+                for (win, w) in s.windows.iter_mut().zip(waves) {
+                    let t = [tp[n - 2], tp[n - 1], tp[n]];
+                    let w = [w[n - 2], w[n - 1], w[n]];
+                    straight &= win.drop_middle(t, w, line.st_reltol, line.st_abstol);
+                }
+            }
             if n == 0 {
                 continue;
             }
@@ -966,10 +1162,23 @@ impl Lines {
                 a.max(b).max(cc) - a.min(b).min(cc)
                     >= (50.0 * (opt.reltol / 3.0 * (a + b + cc) + opt.abstol)).abs()
             };
-            let bends =
-                |p: f64, q: f64| (p - q).abs() >= line.reltol * p.abs().max(q.abs()) + line.abstol;
-            if (bends(d1, d2) && check(a1, a2, a3)) || (bends(d3, d4) && check(b1, b2, b3)) {
+            if (line.bends(d1, d2) && check(a1, a2, a3))
+                || (line.bends(d3, d4) && check(b1, b2, b3))
+            {
                 breaks.push(tp[n - 1] + line.td);
+            }
+        }
+        if opt.try_to_compact && !straight {
+            for w in self.lines.iter_mut().flat_map(|s| &mut s.windows) {
+                w.reset();
+            }
+        }
+        if straight {
+            self.times.remove(n - 1);
+            for s in &mut self.lines {
+                for w in [&mut s.v1, &mut s.i1, &mut s.v2, &mut s.i2] {
+                    w.remove(n - 1);
+                }
             }
         }
         breaks

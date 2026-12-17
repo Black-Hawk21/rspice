@@ -1,6 +1,7 @@
 //! Bipolar junction transistor, Gummel-Poon model as in ngspice 42 (with
 //! the substrate junction; without excess phase):
-//! `Qname collector base emitter [substrate] model [area] [areab=] [areac=]`.
+//! `Qname collector base emitter [substrate] model [area] [areab=] [areac=]
+//! [m=]`.
 //! The substrate junction sits between the substrate (ground when not
 //! given) and the internal collector (`SUBS=1`, vertical, the NPN default)
 //! or the internal base (`SUBS=-1`, lateral, the PNP default).
@@ -246,6 +247,9 @@ pub struct Bjt {
     /// Base and collector area factors (`AREAB=`, `AREAC=`; default AREA).
     pub areab: f64,
     pub areac: f64,
+    /// Parallel multiplier `M=`: `m` identical devices side by side, which
+    /// scales every current, charge and conductance.
+    pub m: f64,
     /// Device temperature (K) and its thermal voltage.
     pub temp: f64,
     pub vt: f64,
@@ -279,6 +283,7 @@ impl Bjt {
             area,
             areab: area,
             areac: area,
+            m: 1.0,
             temp: temp::REFTEMP,
             vt: temp::vt(temp::REFTEMP),
             gmin: GMIN,
@@ -312,6 +317,7 @@ impl Bjt {
             area: self.area,
             areab: self.areab,
             areac: self.areac,
+            m: self.m,
             temp: t,
             vt,
             gmin: self.gmin,
@@ -515,6 +521,19 @@ impl Bjt {
                 }
             }
         }
+        // ngspice applies M where the device is loaded into the matrix, so
+        // the junction charges it checks for truncation error (`qlte`) are
+        // those of one device.
+        if self.m != 1.0 {
+            for t in 0..MAX_TERMINALS {
+                e.i[t] *= self.m;
+                e.q[t] *= self.m;
+                for u in 0..MAX_TERMINALS {
+                    e.g[t][u] *= self.m;
+                    e.c[t][u] *= self.m;
+                }
+            }
+        }
         e
     }
 
@@ -541,6 +560,11 @@ impl Bjt {
             NoiseSource::shot("ib", B, E, ib.v),
             NoiseSource::flicker(B, E, m.kf, m.af, ib.v, 1.0),
         ]);
+        // M devices in parallel: uncorrelated sources, so powers add.
+        for s in &mut out {
+            s.white *= self.m;
+            s.flicker *= self.m;
+        }
         out
     }
 

@@ -4,7 +4,8 @@
 //! - first line is the title; `*` comment lines; `;` and ` $ ` inline comments;
 //!   `+` continuation lines; everything is case-insensitive
 //! - elements: `R`, `C` (`IC=`), `L` (`IC=`), `V`, `I` with `DC`, `PULSE`,
-//!   `SIN`, `EXP`, `PWL` and `AC [MAG [PHASE]]`
+//!   `SIN`, `EXP`, `PWL` and `AC [MAG [PHASE]]`, lines `T`, `O` and `U`,
+//!   semiconductors, controlled and behavioural sources, switches
 //! - directives: `.tran TSTEP TSTOP [TSTART [TMAX]] [UIC]`, `.op`,
 //!   `.dc SRC START STOP STEP [SRC2 START2 STOP2 STEP2]`,
 //!   `.ac DEC|OCT|LIN N FSTART FSTOP`,
@@ -233,6 +234,8 @@ pub fn parse_in(text: &str, dir: Option<&std::path::Path>) -> Result<Circuit, Pa
             parse_device(&line, &models, &mut circuit)?;
         } else if first.as_bytes()[0] == b'o' {
             parse_ltra(&line, &models, &mut circuit)?;
+        } else if first.as_bytes()[0] == b'u' {
+            parse_urc(&line, &models, &mut circuit)?;
         } else {
             parse_element(&line, &mut circuit, &mut refs)?;
         }
@@ -370,7 +373,7 @@ fn parse_model(line: &Line) -> Result<ModelCard, ParseError> {
         err(
             line,
             format!(
-                "model type '{}' is not supported (use D, NPN, PNP, NJF, PJF, NMOS, PMOS, VDMOS, SW or CSW)",
+                "model type '{}' is not supported (use D, NPN, PNP, NJF, PJF, NMOS, PMOS, VDMOS, SW, CSW, LTRA or URC)",
                 t[2]
             ),
         )
@@ -381,9 +384,11 @@ fn parse_model(line: &Line) -> Result<ModelCard, ParseError> {
     }
     let mut i = 3;
     while i < t.len() {
-        const LTRA_FLAGS: [&str; 10] = [
+        const LTRA_FLAGS: [&str; 12] = [
             "ltra",
             "nocontrol",
+            "fullcontrol",
+            "halfcontrol",
             "steplimit",
             "nosteplimit",
             "lininterp",
@@ -650,8 +655,8 @@ fn parse_device(
         {
             &["m"]
         }
-        b'q' => &["areab", "areac"],
-        _ => &[],
+        b'q' => &["areab", "areac", "m"],
+        _ => &["m"],
     };
     if let Some(k) = keys.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(err(
@@ -684,13 +689,16 @@ fn parse_device(
     match &kind {
         DeviceKind::Diode(d) => {
             let m = &d.model;
+            // `area` includes M.
             let r = m.rs / d.area;
             nodes[0] = series_resistor(c, &name, nodes[0], "internal", "rs", r);
             series_temp(c, r, (m.trs1, m.trs2), m.tnom, inst_temp, dtemp);
         }
         DeviceKind::Bjt(b) => {
             let m = &b.model;
-            let (rc, re) = (m.rc / b.area, m.re / b.area);
+            // ngspice: conductances AREA / RC and AREA / RE, times M.
+            let scale = b.area * b.m;
+            let (rc, re) = (m.rc / scale, m.re / scale);
             nodes[0] = series_resistor(c, &name, nodes[0], "collcx", "rc", rc);
             series_temp(c, rc, (m.trc1, m.trc2), m.tnom, inst_temp, dtemp);
             nodes[2] = series_resistor(c, &name, nodes[2], "emitter", "re", re);
@@ -850,7 +858,15 @@ pub(crate) fn build_device_kind(
     let (letter, bsim3, card, keys, area) = (src.letter, src.bsim3, &src.card, &src.keys, src.area);
 
     Ok(match letter {
-        b'd' => DeviceKind::Diode(Diode::nominal(DiodeModel::from_card(card, warnings), area)),
+        b'd' => {
+            let m = keys.get("m").copied().unwrap_or(1.0);
+            if m <= 0.0 {
+                return Err(format!("diode '{}': M must be positive", name));
+            }
+            let mut d = Diode::nominal(DiodeModel::from_card(card, warnings), area * m);
+            d.m = m;
+            DeviceKind::Diode(d)
+        }
         b'q' if card
             .params
             .iter()
@@ -870,6 +886,10 @@ pub(crate) fn build_device_kind(
             let mut b = Bjt::nominal(BjtModel::from_card(card, warnings), area);
             b.areab = keys.get("areab").copied().unwrap_or(area);
             b.areac = keys.get("areac").copied().unwrap_or(area);
+            b.m = keys.get("m").copied().unwrap_or(1.0);
+            if b.m <= 0.0 {
+                return Err(format!("BJT '{}': M must be positive", name));
+            }
             DeviceKind::Bjt(b)
         }
         b'm' if card.kind == crate::devices::ModelType::Vdmos => {
@@ -1053,6 +1073,8 @@ fn parse_ltra(
                 | "rel"
                 | "abs"
                 | "nocontrol"
+                | "fullcontrol"
+                | "halfcontrol"
                 | "steplimit"
                 | "nosteplimit"
                 | "lininterp"
@@ -1094,10 +1116,28 @@ fn parse_ltra(
     }
     l.step_limit = !flag("nosteplimit");
     l.trunc_dont_cut = flag("truncdontcut");
+    // As ngspice, the last of the three control flags counts.
+    l.lte_control = card
+        .params
+        .iter()
+        .rev()
+        .find(|(k, _)| matches!(k.as_str(), "nocontrol" | "fullcontrol" | "halfcontrol"))
+        .is_some_and(|(k, v)| k != "nocontrol" && *v != 0.0);
+    l.trunc_nr = flag("truncnr");
     l.interp = if flag("lininterp") {
         Interp::Linear
     } else if flag("mixedinterp") {
         Interp::Mixed
+    } else if opt.try_to_compact && !flag("quadinterp") {
+        // As ngspice: a merged history is made of straight lines.
+        let w = format!(
+            "model '{}': using linear interpolation because of option trytocompact",
+            card.name
+        );
+        if !c.warnings.contains(&w) {
+            c.warnings.push(w);
+        }
+        Interp::Linear
     } else {
         Interp::Quadratic
     };
@@ -1123,6 +1163,159 @@ fn parse_ltra(
                 line: Box::new(l.clone()),
             },
         });
+    }
+    Ok(())
+}
+
+/// Uniform distributed RC line,
+/// `Uname N1 N2 NREF model L=len [N=lumps]` with
+/// `.model name URC(K= FMAX= RPERL= CPERL= [ISPERL= RSPERL=])`.
+///
+/// Port of ngspice's `urcsetup.c` (Thomas L. Quarles; Berkeley SPICE3 /
+/// ngspice, BSD licence): the line becomes a ladder of resistors `rlo<i>`
+/// from N1 and `rhi<i>` from N2 that meet in the middle, with a capacitor
+/// (or, given ISPERL, a reverse-biased junction diode) to NREF at each
+/// inner node. The sections grow by a factor K towards the middle. Nodes
+/// and elements are named `uname#lo1`, `uname#rlo1` and so on, as ngspice
+/// names them.
+fn parse_urc(
+    line: &Line,
+    models: &HashMap<String, ModelCard>,
+    c: &mut Circuit,
+) -> Result<(), ParseError> {
+    let t = &line.tokens;
+    let name = &t[0];
+    let fail = |message: String| err(line, format!("RC line '{}': {}", name, message));
+    if t.len() < 5 {
+        return Err(fail("expects N1 N2 NREF MODEL L=length [N=lumps]".into()));
+    }
+    let card = models
+        .get(&t[4])
+        .ok_or_else(|| fail(format!("model '{}' is not defined", t[4])))?;
+    if card.kind != ModelType::Urc {
+        return Err(fail(format!("model '{}' is not a URC model", card.name)));
+    }
+    let (mut len, mut lumps) = (None, None);
+    let mut i = 5;
+    while i < t.len() {
+        if t.get(i + 1).map(String::as_str) != Some("=") {
+            return Err(fail(format!("unexpected parameter '{}'", t[i])));
+        }
+        let v = value(line, t.get(i + 2), &t[i])?;
+        match t[i].as_str() {
+            "l" => len = Some(v),
+            // ngspice rounds integer parameters.
+            "n" => lumps = Some((0.5 + v).floor()),
+            other => return Err(fail(format!("parameter '{}' is not supported", other))),
+        }
+        i += 3;
+    }
+    let mut warnings = Vec::new();
+    let p = crate::devices::read_params(
+        card,
+        &[
+            ("k", 1.5),
+            ("fmax", 1e9),
+            ("rperl", 1000.0),
+            ("cperl", 1e-12),
+            ("isperl", f64::NAN),
+            ("rsperl", 0.0),
+        ],
+        &[],
+        &mut warnings,
+    );
+    for w in warnings {
+        if !c.warnings.contains(&w) {
+            c.warnings.push(w);
+        }
+    }
+    let len = len.ok_or_else(|| fail("the length L= must be given".into()))?;
+    let k = p["k"];
+    if k <= 0.0 || k == 1.0 {
+        return Err(fail(format!(
+            "K must be positive and not 1 (it is {}, the ratio of neighbouring sections)",
+            k
+        )));
+    }
+    let (r0, c0) = (len * p["rperl"], len * p["cperl"]);
+    let lumps = lumps.unwrap_or_else(|| {
+        let wnorm = p["fmax"] * r0 * c0 * 2.0 * std::f64::consts::PI;
+        if wnorm < 35.0 {
+            3.0
+        } else {
+            let q = (k - 1.0) / k;
+            ((wnorm * (q * q)).ln() / k.ln()).max(3.0).trunc()
+        }
+    });
+    if lumps < 1.0 {
+        return Err(fail("the number of lumps N must be at least 1".into()));
+    }
+    // First (smallest) section.
+    let sections = k.powf(lumps - 1.0) * (k + 1.0) - 2.0;
+    let r1 = r0 * (k - 1.0) / (2.0 * k.powf(lumps) - 2.0);
+    let c1 = c0 * (k - 1.0) / sections;
+    if !(r1 > 0.0 && r1.is_finite() && c1 >= 0.0) {
+        return Err(fail(
+            "L times RPERL must give a positive resistance (and CPERL not be negative)".into(),
+        ));
+    }
+    let diode = (!p["isperl"].is_nan()).then(|| {
+        let card = ModelCard {
+            name: format!("{}#diodemod", name),
+            kind: ModelType::D,
+            params: vec![
+                ("cjo".into(), c1),
+                ("rs".into(), len * lumps * p["rsperl"]),
+                ("is".into(), len * p["isperl"] * (k - 1.0) / sections),
+            ],
+        };
+        DiodeModel::from_card(&card, &mut Vec::new())
+    });
+
+    let (mut lo, mut hi) = (c.node(&t[1]), c.node(&t[2]));
+    let reference = c.node(&t[3]);
+    let lumps = lumps as usize;
+    let mut scale = 1.0;
+    for i in 1..=lumps {
+        let hi_next = c.node(&format!("{}#hi{}", name, i));
+        // The two halves meet at the last section.
+        let lo_next = if i == lumps {
+            hi_next
+        } else {
+            c.node(&format!("{}#lo{}", name, i))
+        };
+        for (side, pos, neg) in [("rlo", lo, lo_next), ("rhi", hi_next, hi)] {
+            c.elements.push(Element {
+                name: format!("{}#{}{}", name, side, i),
+                pos,
+                neg,
+                kind: ElementKind::Resistor { r: scale * r1 },
+            });
+        }
+        let shunts = [("lo", lo_next), ("hi", hi_next)];
+        for (side, node) in &shunts[..if i == lumps { 1 } else { 2 }] {
+            if let Some(model) = &diode {
+                let dname = format!("{}#d{}{}", name, side, i);
+                let rs = model.rs / scale;
+                let anode = series_resistor(c, &dname, *node, "internal", "rs", rs);
+                let kind = DeviceKind::Diode(Diode::nominal(model.clone(), scale));
+                let dev =
+                    Device::new(dname, vec![anode, reference], kind).map_err(|e| err(line, e))?;
+                c.devices.push(dev);
+            } else {
+                c.elements.push(Element {
+                    name: format!("{}#c{}{}", name, side, i),
+                    pos: *node,
+                    neg: reference,
+                    kind: ElementKind::Capacitor {
+                        c: scale * c1,
+                        ic: None,
+                    },
+                });
+            }
+        }
+        scale *= k;
+        (lo, hi) = (lo_next, hi_next);
     }
     Ok(())
 }
@@ -2566,6 +2759,13 @@ fn parse_options(line: &Line, c: &mut Circuit) {
         if name == "interp" && !has_value {
             c.options.interp = true;
             i += 1;
+            continue;
+        }
+        if name == "trytocompact" {
+            // A flag, also written `trytocompact=1` (or `=0` for off).
+            let on = !has_value || t.get(i + 2).and_then(|v| parse_value(v)) != Some(0.0);
+            c.options.try_to_compact = on;
+            i += if has_value { 3 } else { 1 };
             continue;
         }
         if (name == "sparse" || name == "dense") && !has_value {

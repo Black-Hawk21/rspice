@@ -24,7 +24,7 @@ use super::tline;
 use super::{SimError, Waveforms};
 use crate::circuit::{Circuit, ElementKind, Method, SimOptions, TimeScale, TranSpec, Waveform};
 use crate::devices::switch::{FirstMode, SwitchStates};
-use crate::devices::MAX_TERMINALS;
+use crate::devices::{DeviceKind, MAX_TERMINALS};
 use crate::linalg::{Lu, Matrix};
 use std::collections::HashMap;
 
@@ -192,6 +192,10 @@ struct StateMap {
     /// device's [`Device::lte_slots`](crate::devices::Device::lte_slots).
     lte_dev: Vec<usize>,
     lte_len: usize,
+    /// Which LTE states belong to device types whose truncation error
+    /// ngspice checks before that of the lossy lines (`C`, `L`, `Q`, `D`,
+    /// `J` and BSIM3; its device table is mostly alphabetical).
+    lte_before_ltra: Vec<bool>,
 }
 
 impl StateMap {
@@ -226,6 +230,17 @@ impl StateMap {
                 lte_len - d.lte_slots().len()
             })
             .collect();
+        let mut lte_before_ltra = vec![true; n_elem];
+        for d in &c.devices {
+            let before = matches!(
+                d.kind,
+                DeviceKind::Bjt(_)
+                    | DeviceKind::Bsim3(_)
+                    | DeviceKind::Diode(_)
+                    | DeviceKind::Jfet(_)
+            );
+            lte_before_ltra.extend(d.lte_slots().iter().map(|_| before));
+        }
         StateMap {
             elem,
             dev,
@@ -233,6 +248,7 @@ impl StateMap {
             n_elem,
             lte_dev,
             lte_len,
+            lte_before_ltra,
         }
     }
 
@@ -615,6 +631,7 @@ fn march(
     let mut lines = tline::start(c, layout, &x, run.uic);
     // Lossy lines keep every accepted point for their convolutions.
     let mut ltra = super::ltra::Lines::start(c, layout, &x, run.uic);
+    let ltra_control = ltra.lte_control(c);
     let (formula, max_order) = match c.method {
         Method::Trapezoidal => (Formula::Trapezoidal, opt.maxord.clamp(1, 2)),
         Method::Gear => (Formula::Gear, opt.maxord.clamp(1, MAX_ORDER)),
@@ -681,6 +698,7 @@ fn march(
         let key = step.ag[0].to_bits();
         let mut terms = map.element_terms(&ih);
         tline::inputs(&lines, t_new, &mut terms);
+        let mut ltra_inputs = Vec::new();
         let ltra_entries = if ltra.is_empty() {
             None
         } else {
@@ -688,6 +706,7 @@ fn march(
             for &(i, v) in &st.inputs {
                 terms[i] = v;
             }
+            ltra_inputs = st.inputs;
             Some(st.entries)
         };
         let with_ltra = |m: &Matrix| {
@@ -792,13 +811,36 @@ fn march(
         let mut next_delta = delta;
         if !first {
             let sw_limit = crate::devices::switch::step_limit(c, &sw, delta)
-                .min(tline::step_limit(c, layout, &lines, &x_new, t_new, &deltas))
-                .min(ltra.step_limit(c));
+                .min(tline::step_limit(c, layout, &lines, &x_new, t_new, &deltas));
+            // Lossy lines that check their convolution error start from the
+            // limits of the devices ngspice asks before them.
+            let line_limit = |ord: usize| {
+                let before = if ltra_control {
+                    let pick = |v: &[State]| -> Vec<State> {
+                        let it = v.iter().zip(&map.lte_before_ltra);
+                        it.filter(|(_, &b)| b).map(|(s, _)| *s).collect()
+                    };
+                    let past: Vec<Past> = lte_past
+                        .iter()
+                        .zip(&map.lte_before_ltra)
+                        .filter(|(_, &b)| b)
+                        .map(|(p, _)| *p)
+                        .collect();
+                    truncation_limit(&opt, formula, &pick(&lte_new), &past, &deltas, ord)
+                } else {
+                    f64::INFINITY
+                };
+                ltra.step_limit(c, layout, &x_new, t_new, &ltra_inputs, before)
+            };
             let lte = |ord: usize| {
                 let growth = if ord > 2 { HIGH_ORDER_GROWTH } else { 2.0 };
-                let mut limit = (growth * delta).min(sw_limit).min(truncation_limit(
-                    &opt, formula, &lte_new, &lte_past, &deltas, ord,
-                ));
+                let mut limit =
+                    (growth * delta)
+                        .min(sw_limit)
+                        .min(line_limit(ord))
+                        .min(truncation_limit(
+                            &opt, formula, &lte_new, &lte_past, &deltas, ord,
+                        ));
                 if ord > 2 {
                     // Beyond ngspice's orders, also every terminal charge
                     // (junctions included), for safety.

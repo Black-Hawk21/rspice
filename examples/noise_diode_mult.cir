@@ -1,0 +1,7 @@
+Shot and flicker noise of diodes with M= (no RS: ngspice 42 scales its noise by the area twice)
+VB in 0 DC 5 AC 1
+RB in a 4.7k
+D1 a 0 dm area=2 m=3
+.model dm d(is=1e-14 cjo=4p tt=2n kf=1e-15 af=1.2)
+.noise v(a) vb dec 5 1 1g 1
+.end

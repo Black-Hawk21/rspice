@@ -241,3 +241,94 @@ fn series_resistances_and_bsim3_instances() {
     };
     assert!(id(0.2).abs() < id(0.1).abs());
 }
+
+/// `M=3` on a BJT is three identical devices in parallel: same operating
+/// point, transient, and small-signal and noise behaviour (series
+/// resistances, area factors and the substrate junction included).
+#[test]
+fn bjt_multiplier_is_parallel_devices() {
+    let deck = |q: &str, analysis: &str| {
+        format!(
+            "bjt m\nVCC vcc 0 5\nVSUB s 0 -1\nVIN in 0 DC 1 AC 1 PULSE(0 1.3 1n 1n 1n 10n 30n)\n\
+             RB in b 3k\nRC vcc c 500\n{q}\n\
+             .model qn NPN(IS=1e-16 BF=90 BR=2 VAF=40 IKF=4m TF=0.2n TR=2n CJE=0.5p CJC=0.3p \
+             XCJC=0.5 CJS=0.6p RB=80 RBM=20 RC=10 RE=2 KF=1e-15 ISS=1e-17)\n{analysis}\n.end\n"
+        )
+    };
+    let one = "Q1 c b 0 s qn 1.5 AREAB=2 M=3";
+    let three = "Q1 c b 0 s qn 1.5 AREAB=2\nQ2 c b 0 s qn 1.5 AREAB=2\nQ3 c b 0 s qn 1.5 AREAB=2";
+
+    // Newton tolerances tight enough to compare the two closely.
+    let opts = ".options reltol=1e-7 abstol=1e-15 vntol=1e-10 trtol=1e4";
+    let (a, b) = (
+        sim(&deck(one, &format!("{opts}\n.tran 0.1n 30n"))),
+        sim(&deck(three, &format!("{opts}\n.tran 0.1n 30n"))),
+    );
+    for sig in ["v(c)", "v(b)", "i(vcc)", "i(vsub)"] {
+        let peak = b
+            .signal(sig)
+            .unwrap()
+            .iter()
+            .fold(0.0, |m: f64, v| m.max(v.abs()));
+        for (&t, va) in a.time.iter().zip(a.signal(sig).unwrap()) {
+            let vb = b.at(sig, t).unwrap();
+            assert!((va - vb).abs() < 1e-5 * peak, "{sig} at {t:e}: {va} {vb}");
+        }
+    }
+
+    let noise = |q: &str| {
+        let c = rspice::netlist::parse(&deck(q, &format!("{opts}\n.noise v(c) vin dec 5 10 10g")))
+            .unwrap();
+        rspice::analysis::noise::noise(&c).unwrap()
+    };
+    let (a, b) = (noise(one), noise(three));
+    for (va, vb) in a
+        .onoise
+        .iter()
+        .zip(&b.onoise)
+        .chain(a.inoise.iter().zip(&b.inoise))
+    {
+        assert!((va - vb).abs() < 1e-5 * vb, "noise: {va} {vb}");
+    }
+
+    let bad = rspice::netlist::parse(&deck("Q1 c b 0 qn M=0", ".op"));
+    assert!(bad.unwrap_err().to_string().contains("M must be positive"));
+}
+
+/// `M=3` on a diode is three diodes in parallel (series resistance,
+/// breakdown, transit time and flicker noise included), and `.sens` by its
+/// area agrees with re-solving.
+#[test]
+fn diode_multiplier_is_parallel_devices() {
+    let deck = |d: &str, an: &str| {
+        format!(
+            "d m\nV1 in 0 DC 3 AC 1 PULSE(-9 4 1n 1n 1n 10n 30n)\nR1 in a 300\n{d}\n\
+             .model dm D(IS=1e-14 RS=8 CJO=2p TT=1n BV=6 IBV=1m KF=1e-15 AF=1.3)\n\
+             .options reltol=1e-7 abstol=1e-15 vntol=1e-10 trtol=1e4\n{an}\n.end\n"
+        )
+    };
+    let one = "D1 a 0 dm 2 M=3";
+    let three = "D1 a 0 dm 2\nD2 a 0 dm 2\nD3 a 0 dm 2";
+    let (a, b) = (
+        sim(&deck(one, ".tran 0.1n 30n")),
+        sim(&deck(three, ".tran 0.1n 30n")),
+    );
+    for (&t, va) in a.time.iter().zip(a.signal("v(a)").unwrap()) {
+        let vb = b.at("v(a)", t).unwrap();
+        assert!((va - vb).abs() < 1e-4, "{t:e}: {va} {vb}");
+    }
+    let noise = |d: &str| {
+        let c = rspice::netlist::parse(&deck(d, ".noise v(a) v1 dec 5 1 1g")).unwrap();
+        rspice::analysis::noise::noise(&c).unwrap().onoise
+    };
+    for (va, vb) in noise(one).iter().zip(noise(three)) {
+        assert!((va - vb).abs() < 1e-6 * vb, "{va} {vb}");
+    }
+    let c = rspice::netlist::parse(&deck(one, ".sens v(a)")).unwrap();
+    let s = rspice::analysis::sens::sens_dc(&c).unwrap();
+    let area = |x: f64| op(&deck(&format!("D1 a 0 dm AREA={x} M=3"), ".op"), "v(a)");
+    let fd = (area(2.001) - area(1.999)) / 0.002;
+    let got = s.signal("d1_area").unwrap()[0];
+    assert!((got - fd).abs() < 1e-3 * fd.abs(), "{got} {fd}");
+    assert!(rspice::netlist::parse(&deck("D1 a 0 dm M=-1", ".op")).is_err());
+}

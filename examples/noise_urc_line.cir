@@ -1,0 +1,10 @@
+Thermal and shot noise of uniform RC lines, linear and with forward-biased diodes
+V1 in 0 DC 0.6 AC 1
+Rs in a 1k
+U1 a b 0 wire L=10 N=3
+U2 b out 0 well L=5 N=2
+Rl out 0 100k
+.model wire URC(K=2 RPERL=500 CPERL=10f)
+.model well URC(K=1.5 RPERL=300 CPERL=20f ISPERL=1e-16)
+.noise v(out) v1 dec 5 1k 10g 1
+.end

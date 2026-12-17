@@ -599,3 +599,56 @@ fn tran_examples_with_high_order_gear_match_ngspice() {
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
+
+/// Switching decks with BJTs and diodes differ from ngspice by a few tenths
+/// of a percent at the default RELTOL only because ngspice keeps the charges
+/// of its second-to-last Newton iterate. With tight Newton tolerances (and
+/// TRTOL raised to keep the same steps) they must agree closely.
+#[test]
+fn converged_switching_decks_match_ngspice_closely() {
+    if !ngspice_available() {
+        if std::env::var("RSPICE_REQUIRE_NGSPICE").as_deref() == Ok("1") {
+            panic!("ngspice not found but RSPICE_REQUIRE_NGSPICE=1");
+        }
+        eprintln!("ngspice not installed; skipping comparison");
+        return;
+    }
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples");
+    for name in [
+        "tran_bjt_mult",
+        "tran_bjt_substrate",
+        "tran_diode_mult",
+        "tran_urc_line",
+    ] {
+        let text = std::fs::read_to_string(dir.join(format!("{name}.cir"))).unwrap();
+        let deck = text.replacen(
+            ".tran",
+            ".options reltol=1e-6 abstol=1e-15 vntol=1e-9 trtol=7000\n.tran",
+            1,
+        );
+        let ours = run(&rspice::netlist::parse(&deck).unwrap()).unwrap();
+        let work = std::env::temp_dir().join(format!(
+            "rspice-ngspice-{}-tight-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&work).unwrap();
+        let sigs = signals(&ours);
+        let (time, theirs) = run_ngspice(&deck, &sigs, &work);
+        let _ = std::fs::remove_dir_all(&work);
+        assert_eq!(ours.time.len(), time.len(), "{name}");
+        for (sig, r) in sigs.iter().zip(&theirs) {
+            let peak = r.iter().fold(0.0, |m: f64, v| m.max(v.abs())).max(1e-9);
+            let worst = time
+                .iter()
+                .zip(r)
+                .map(|(&t, v)| (ours.at(sig, t).unwrap() - v).abs())
+                .fold(0.0, f64::max);
+            println!("{name}: {sig:<10} {:.1e} of peak", worst / peak);
+            assert!(
+                worst < 1e-5 * peak,
+                "{name}: {sig}: {:e} of peak",
+                worst / peak
+            );
+        }
+    }
+}

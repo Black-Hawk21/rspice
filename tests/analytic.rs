@@ -137,3 +137,75 @@ fn missing_analysis_is_an_error() {
     let c = rspice::netlist::parse("none\nR1 a 0 1\n").unwrap();
     assert_eq!(run(&c).unwrap_err(), SimError::NoAnalysis);
 }
+
+/// Uniform RC line `U`: total resistance and capacitance, the geometric
+/// grading, the lump count from FMAX, and the distributed-line response.
+#[test]
+fn uniform_rc_line() {
+    use rspice::circuit::ElementKind;
+    let parse = |u: &str, model: &str| {
+        rspice::netlist::parse(&format!(
+            "u\nV1 in 0 DC 1 AC 1\n{u}\nRl out 0 1k\n.model um urc({model})\n.op\n.end\n"
+        ))
+    };
+    let c = parse(
+        "U1 in out 0 um L=20 N=4",
+        "K=2 RPERL=50 CPERL=1p RSPERL=1 FMAX=1g",
+    )
+    .unwrap();
+    let (mut r, mut cap) = (Vec::new(), Vec::new());
+    for e in &c.elements {
+        match e.kind {
+            ElementKind::Resistor { r: v } if e.name.contains('#') => r.push((e.name.clone(), v)),
+            ElementKind::Capacitor { c: v, .. } => cap.push((e.name.clone(), v)),
+            _ => {}
+        }
+    }
+    assert_eq!((r.len(), cap.len()), (8, 7));
+    assert!((r.iter().map(|x| x.1).sum::<f64>() - 1000.0).abs() < 1e-9);
+    assert!((cap.iter().map(|x| x.1).sum::<f64>() - 20e-12).abs() < 1e-24);
+    let get = |n: &str| r.iter().chain(&cap).find(|x| x.0 == n).unwrap().1;
+    assert!((get("u1#rlo3") / get("u1#rhi1") - 4.0).abs() < 1e-12);
+    assert!((get("u1#clo4") / get("u1#chi1") - 8.0).abs() < 1e-12);
+
+    // Lumps: 3 for a short line, log(...)/log(K) for a long one.
+    let lumps = |u: &str, m: &str| {
+        let c = parse(u, m).unwrap();
+        let n = c.elements.iter();
+        n.filter(|e| e.name.starts_with("u1#rlo")).count()
+    };
+    assert_eq!(lumps("U1 in out 0 um L=1", ""), 3);
+    // 2 pi FMAX R C = 1.2566e5; ln(that / 9) / ln 1.5 = 23.5
+    assert_eq!(
+        lumps("U1 in out 0 um L=100", "FMAX=2g RPERL=1k CPERL=1p"),
+        23
+    );
+    // With ISPERL the capacitors become junction diodes.
+    let c = parse("U1 in out 0 um L=1 N=3", "ISPERL=1e-15 CPERL=1p RSPERL=5").unwrap();
+    assert_eq!(c.devices.len(), 5);
+    assert!(!c.elements.iter().any(|e| e.name.contains("#c")));
+    assert!(c.element_index("u1#dlo1#rs").is_some());
+
+    // Open-ended line: v(out)/v(in) = 1 / cosh(sqrt(j w R C)).
+    let deck = "u\nV1 in 0 AC 1\nU1 in out 0 um L=100 N=60\nRl out 0 1t\n\
+                .model um urc(K=1.05 RPERL=10 CPERL=10f)\n.ac dec 5 1meg 1g\n.end\n";
+    let w = rspice::analysis::ac::ac(&rspice::netlist::parse(deck).unwrap()).unwrap();
+    let k = w.names.iter().position(|n| n == "v(out)").unwrap();
+    for (f, z) in w.freq.iter().zip(&w.data[k]) {
+        // sqrt(j x) = a (1 + j); |cosh(a + j a)|^2 = sinh(a)^2 + cos(a)^2
+        let a = (std::f64::consts::PI * f * 1e3 * 1e-12).sqrt();
+        let exact = 1.0 / (a.sinh().powi(2) + a.cos().powi(2)).sqrt();
+        assert!((z.abs() - exact).abs() < 2e-3, "{f:e}: {} {exact}", z.abs());
+    }
+
+    for (u, m, what) in [
+        ("U1 in out 0 um N=3", "", "L="),
+        ("U1 in out 0 um L=1 N=0", "", "N must be at least 1"),
+        ("U1 in out 0 um L=1", "K=1", "K must be positive and not 1"),
+        ("U1 in out 0 um L=-1", "", "positive resistance"),
+        ("U1 in out 0 um L=1 M=2", "", "'m' is not supported"),
+    ] {
+        let e = parse(u, m).unwrap_err().to_string();
+        assert!(e.contains(what), "{e}");
+    }
+}

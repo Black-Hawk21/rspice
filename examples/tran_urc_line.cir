@@ -1,0 +1,12 @@
+Uniform RC lines (U) driven by a pulse: linear (capacitors) and with junction diodes to the substrate (ISPERL, RSPERL)
+VSUB sub 0 -1
+Vin in 0 PULSE(0 2 1n 0.2n 0.2n 8n 20n)
+Rs in a 100
+U1 a b 0 wire L=100 N=6
+U2 a d sub well L=20
+Rb b 0 100k
+Cd d 0 50f
+.model wire URC(K=1.5 RPERL=50 CPERL=2f)
+.model well URC(K=2 FMAX=10g RPERL=200 CPERL=20f ISPERL=1e-18 RSPERL=2)
+.tran 0.05n 30n
+.end

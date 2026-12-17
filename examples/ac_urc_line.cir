@@ -1,0 +1,14 @@
+Uniform RC lines (U): lump count from FMAX, from N=, and default K and CPERL, inside a subcircuit
+V1 in 0 AC 1
+Rs in a 50
+U1 a b 0 poly L=200
+X1 b out line len=50
+Rl out 0 1meg
+.subckt line p q len=1
+U1 p q 0 short L={len} N=5
+C1 q 0 10f
+.ends
+.model poly URC(K=2 FMAX=20g RPERL=40 CPERL=0.5f)
+.model short URC(RPERL=100 CPERL=1f)
+.ac dec 10 1meg 100g
+.end

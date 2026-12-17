@@ -1,5 +1,46 @@
 # rspice vs ngspice 42: status and what is missing
 
+## Small gaps closed (17 Dec 2026)
+
+- Two errors in the lossy line's RLC convolution, inherited from ngspice's
+  `LTRArlcCoeffsSetup`, are fixed in rspice: h2 was integrated over the whole
+  interval containing TD instead of from TD on (the right limit is commented
+  out in ngspice), and the history was cut off at the first coefficient that
+  rounds to exactly 0, which can happen at any step. Low-loss lines barely
+  change (the example decks still match ngspice). Against the exact `.ac`
+  response, a settled sine through a 200 ohm, 50 ohm-impedance line is off by
+  0.8% in ngspice 42 and 0.02% in rspice; a fine-step pulse run of a 6 ohm
+  line where the cut-off strikes is off by 12% in ngspice. With these two
+  places corrected, ngspice takes rspice's time points.
+- BJT `M=`: scales currents, charges, conductances, noise and RC/RE, and as
+  in ngspice not the charges checked for truncation error. Diode `M=`:
+  multiplies the area, with IBV and flicker noise per diode, as ngspice.
+- `.options trytocompact` for lossy lines, with linear interpolation by
+  default as in ngspice, but not ngspice's test for droppable points
+  (`LTRAstraightLineCheck` in `ltraacct.c`): that compares each new point
+  only with the last two, so slow bends add up without limit (on a long run
+  of an R LEN = 20 ohm line it is off by more than the signal's swing).
+  rspice keeps every dropped point within COMPACTREL (default RELTOL) of the
+  line that replaces it. COMPACTABS is in volts and amperes, where ngspice
+  compares it with an area in volt-seconds. A 15000-step run takes 0.08 s instead of 5 s. The
+  error on lossy RLC lines grows slowly with the length of the run (1% of
+  the swing there after 1.5 us, 0.2% with COMPACTREL=1e-4).
+- LTRA `NOSTEPLIMIT` still limits the step to TD while a wave bends.
+- LTRA `FULLCONTROL`, `HALFCONTROL` and `TRUNCNR` (`ltratrun.c`,
+  `LTRAlteCalculate`). ngspice 42 does not register the first two ("unrecognized
+  parameter - ignored"), so its code for all three never runs; rspice's port
+  was compared with an ngspice 42 that has them added to `LTRAmPTable`. They
+  are of little use: `FULLCONTROL` alone halves limits that are far from
+  binding, the estimate is identically zero for RC lines (ngspice subtracts
+  two equal expressions), and with `NOSTEPLIMIT TRUNCDONTCUT FULLCONTROL
+  TRUNCNR` the extra steps did not make the test lines more accurate. For
+  accuracy keep the default limits and tighten RELTOL.
+- Uniform RC line `U` (`urcsetup.c`), expanded by the netlist parser.
+- ngspice 42 bugs found on the way: the thermal noise of a diode's RS is
+  scaled by AREA twice (`dionoise.c`), and `.sens` lists wrong values next to
+  the names in a circuit with a `U` line. `.sens` in rspice leaves out the
+  elements a `U` line is made of.
+
 ## Handoff (15 Dec 2026, third round)
 
 **Done in this round** (on top of the second round below; every commit
@@ -129,7 +170,7 @@ results; **port** = translate ngspice's C (BSD-3, attribution kept in the file).
 | 17 | VDMOS power MOSFET | vdmos | **done**: ported without self-heating (channel, quasi saturation, nonlinear CGD, body diode with breakdown and RB, RG/RS/RDS, PCHAN, temperature, noise as ngspice) |
 | 18 | VBIC BJT (level 4/9) | vbic | **done**: ported, isothermal (`vbic_4T_it_cf_fj` with dual numbers, temperature mapping, noise); RTH > 0 runs isothermally with a warning |
 | 19 | Lossless transmission line `T`, lossy `O` (LTRA) | tra, ltra | `T` **done**: ported (DC, AC, transient with UIC; also fixed when a step remembers its length before a breakpoint, as ngspice with XSPICE); `O` **done**: ported (RLC, RC, LC, RG; convolution over every accepted point, ngspice's breakpoints and step limits; identical time points on the example decks) |
-| 20 | MESFET `Z`, HFET, HiSIM, BSIM-SOI, HICUM, uniform RC line `U` | various | port later, on demand |
+| 20 | MESFET `Z`, HFET, HiSIM, BSIM-SOI, HICUM | various | port later, on demand; uniform RC line `U` **done** (netlist expansion, `urcsetup.c`) |
 
 ## Tier 4: analyses and outputs
 
@@ -150,7 +191,8 @@ results; **port** = translate ngspice's C (BSD-3, attribution kept in the file).
 - `T` lines into ringing nonlinear loads: the slope-change breakpoint test fires on 1e-10 V noise, so breakpoints can differ from ngspice (seen <0.5%).
 - MOSFET levels 1/3 with Meyer capacitances under `method=gear` (and trapezoidal at coarse steps): through fast edges at the maximum step, ngspice's truncation-error test shortens a step that ours accepts, giving up to about 1% difference; with a maximum step a few times smaller both agree.
 - Noise of the new elements (controlled sources are noiseless in ngspice too; switches have thermal noise of their resistance).
-- BJT: excess phase PTF is not modelled (warning). `M=` is not supported on BJTs.
+- BJT: excess phase PTF is not modelled (warning).
+- Transients with BJTs or diodes differ from ngspice by up to 0.3% at the default RELTOL: ngspice keeps the charges of its second-to-last Newton iterate, rspice those of the converged solution (it is within 1e-6 of the RELTOL=1e-6 result). With tight tolerances both agree to about 1e-6.
 - `.sens`: AC values differ from ngspice 42's, which are wrong; BSIM3, VBIC and VDMOS parameters are not listed.
 - Two MOSFETs sharing a drain node whose only capacitance is their Meyer gate-drain capacitance can still converge to a different transient than ngspice (one device on such a node now matches).
 - VDMOS, VBIC: no self-heating. ngspice's own VBIC transients with QCO and GAMM depend on the time step (its Qbcx stamp bug); rspice's do not.

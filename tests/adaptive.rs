@@ -325,3 +325,149 @@ fn gear_high_order_with_devices() {
         assert!(e6 < 1.5 * e2 + 1e-3, "{e6} vs {e2}");
     }
 }
+
+/// `.options trytocompact` drops points from the lossy lines' history where
+/// the waveforms are straight, and must not disturb the result by more than
+/// its tolerance suggests. (ngspice's test lets slow bends through: there
+/// the first deck is off by a third and the second by more than its swing.)
+#[test]
+fn ltra_compaction_keeps_the_waveform() {
+    let mismatched = |opt: &str| {
+        format!(
+            "ltra\nVin in 0 PULSE(0 1 0.2n 0.5n 0.5n 6n 16n)\nRs in a 25\nO1 a 0 b 0 ll\nRl b 0 200\n\
+             .model ll ltra r=12 l=250n c=100p len=0.5 compactrel=2e-3 compactabs=1e-9\n\
+             {opt}\n.tran 0.05n 32n\n.end\n"
+        )
+    };
+    let deck = |opt: &str| {
+        format!(
+            "ltra\nVin in 0 PULSE(0 1 1n 1n 1n 40n 200n)\nRs in a 50\nO1 a 0 b 0 ll\nRl b 0 50\n\
+             .model ll ltra r=40 l=250n c=100p len=0.5\n{opt}\n.tran 0.1n 400n\n.end\n"
+        )
+    };
+    let plain = sim(&deck("")).0;
+    for (plain, compact, tol) in [
+        (
+            sim(&mismatched("")).0,
+            mismatched(".options trytocompact"),
+            1e-3,
+        ),
+        (plain.clone(), deck(".options trytocompact"), 5e-3),
+    ] {
+        let (w, s) = sim(&compact);
+        let err = max_err(&w, "v(b)", |t| plain.at("v(b)", t).unwrap());
+        println!("{err:e} {s:?}");
+        assert!(err < tol, "{err}");
+    }
+    // Off again with `=0`: exactly the plain run.
+    let off = sim(&deck(".options trytocompact=0")).0;
+    assert_eq!(off.signal("v(b)"), plain.signal("v(b)"));
+
+    // Linear interpolation is used with it, as ngspice warns, unless the
+    // model names another one.
+    let warned = |d: &str| {
+        let c = rspice::netlist::parse(d).unwrap();
+        c.warnings
+            .iter()
+            .any(|w| w.contains("linear interpolation"))
+    };
+    assert!(warned(&deck(".options trytocompact")));
+    assert!(!warned(
+        &deck(".options trytocompact").replace("len=0.5", "len=0.5 quadinterp")
+    ));
+}
+
+/// The LTRA flags FULLCONTROL, HALFCONTROL and TRUNCNR. ngspice 42 has the
+/// code but does not register the first two, so the step counts here come
+/// from an ngspice 42 built with them added to its parameter table (and
+/// with the errors in its RLC convolution fixed, see
+/// `ltra_rlc_matches_exact_ac`).
+#[test]
+fn ltra_error_control_matches_ngspice_code() {
+    let steps = |flags: &str, line: &str| {
+        let (_, s) = sim(&format!(
+            "ltra\n.options reltol=1e-5\nVin in 0 PULSE(0 1 0.1n 1n 1n 5n 20n)\nRs in a 25\n\
+             O1 a 0 b 0 ll\nRl b 0 100\n.model ll ltra {flags} {line}\n\
+             .tran 0.02n 30n 0 30n\n.end\n"
+        ));
+        s.accepted + 1
+    };
+    let rlc = "r=400 l=250n c=100p len=0.5";
+    // By itself the control only halves limits that are far from binding.
+    assert_eq!(steps("", rlc), 1419);
+    assert_eq!(steps("fullcontrol", rlc), 1419);
+    assert_eq!(steps("nosteplimit truncdontcut", rlc), 93);
+    assert_eq!(steps("nosteplimit truncdontcut fullcontrol", rlc), 93);
+    for control in ["fullcontrol", "halfcontrol"] {
+        let flags = format!("nosteplimit truncdontcut {control} truncnr");
+        assert_eq!(steps(&flags, rlc), 132, "{control}");
+    }
+    // TRUNCNR needs the control, the last control flag counts, and RC lines
+    // are not controlled (ngspice's estimate is always zero for them).
+    assert_eq!(steps("nosteplimit truncdontcut truncnr", rlc), 93);
+    assert_eq!(
+        steps(
+            "nosteplimit truncdontcut truncnr fullcontrol nocontrol",
+            rlc
+        ),
+        93
+    );
+    let rc = "r=400 c=100p len=0.5";
+    assert_eq!(steps("fullcontrol truncnr", rc), steps("", rc));
+}
+
+/// A settled sine through a lossy line must have the gain and phase of
+/// `.ac`, which is exact. ngspice 42 is off by 8e-3 at r=400 here: it
+/// integrates h2 over part of the line's delay, and rspice did too.
+#[test]
+fn ltra_rlc_matches_exact_ac() {
+    let f = 300e6;
+    for (r, tol) in [(5.0, 4e-4), (100.0, 4e-4), (400.0, 4e-4)] {
+        let deck = |src: &str, an: &str| {
+            format!(
+                "ltra\n.options reltol=1e-4\nVin in 0 {src}\nRs in a 25\nO1 a 0 b 0 ll\nRl b 0 100\n\
+                 .model ll ltra r={r} l=250n c=100p len=0.5\n{an}\n.end\n"
+            )
+        };
+        let c = rspice::netlist::parse(&deck("AC 1", ".ac lin 1 300meg 300meg")).unwrap();
+        let w = rspice::analysis::ac::ac(&c).unwrap();
+        let exact = w.data[w.names.iter().position(|n| n == "v(b)").unwrap()][0];
+        // Steps of TD / 25, so points land exactly on others TD later.
+        let w = sim(&deck("SIN(0 1 300meg)", ".tran 0.1n 60n 0 0.1n")).0;
+        // Fit a sin + b cos over the last 6 periods (least squares).
+        let (mut ss, mut sc, mut cc, mut ys, mut yc) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for (&t, &v) in w.time.iter().zip(w.signal("v(b)").unwrap()) {
+            if t > 40e-9 {
+                let (s, c) = (2.0 * std::f64::consts::PI * f * t).sin_cos();
+                ss += s * s;
+                sc += s * c;
+                cc += c * c;
+                ys += v * s;
+                yc += v * c;
+            }
+        }
+        let det = ss * cc - sc * sc;
+        let (a, b) = ((ys * cc - yc * sc) / det, (yc * ss - ys * sc) / det);
+        let err = (a - exact.re).hypot(b - exact.im) / exact.abs();
+        println!("r={r}: {err:e}");
+        assert!(err < tol, "r={r}: {err:e}");
+    }
+}
+
+/// Coarse steps on a very lossy line stay close to fine ones. They were off
+/// by 0.75% with ngspice's two errors: the wrong limit of the h2 integral,
+/// and the history cut off at any coefficient that rounds to exactly zero.
+#[test]
+fn ltra_pulse_converges_with_the_step() {
+    let deck = |tran: &str| {
+        format!(
+            "ltra\nVin in 0 PULSE(0 1 0.1n 1n 1n 5n 20n)\nRs in a 25\nO1 a 0 b 0 ll\nRl b 0 100\n\
+             .model ll ltra r=400 l=250n c=100p len=0.5\n{tran}\n.end\n"
+        )
+    };
+    let fine = sim(&deck(".options reltol=1e-5\n.tran 0.02n 30n 0 0.01n")).0;
+    let coarse = sim(&deck(".tran 0.02n 30n 0 30n")).0;
+    let err = max_err(&coarse, "v(b)", |t| fine.at("v(b)", t).unwrap());
+    println!("{err:e}");
+    assert!(err < 1e-3, "{err}");
+}

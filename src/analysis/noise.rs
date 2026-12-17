@@ -199,10 +199,13 @@ pub fn noise(c: &Circuit) -> Result<NoiseResult, SimError> {
         if let ElementKind::Resistor { r } = e.kind {
             let kt4 = 4.0 * BOLTZ * c.element_temperature(idx);
             // A device's series resistor `dev#rs` is reported under the
-            // device, as ngspice does.
-            let (element, source) = match e.name.split_once('#') {
-                Some((dev, src)) => (dev.to_string(), src.to_string()),
-                None => (e.name.clone(), "thermal".to_string()),
+            // device, as ngspice does. The resistors `u1#rlo1` of a `U` line
+            // are elements of their own (as are its diodes, `u1#dlo1#rs`).
+            let (element, source) = match e.name.rsplit_once('#') {
+                Some((dev, src)) if !dev.starts_with('u') || dev.contains('#') => {
+                    (dev.to_string(), src.to_string())
+                }
+                _ => (e.name.clone(), "thermal".to_string()),
             };
             // ngspice's VDMOS has no noise in RG, RB or RDS.
             if matches!(source.as_str(), "rg" | "rb" | "rds")

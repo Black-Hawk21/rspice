@@ -1,0 +1,15 @@
+BJT parallel multiplier M= with RB/RC/RE, split B-C capacitance, area factors and substrate junctions (vertical NPN, lateral PNP)
+VCC vcc 0 5
+VSUB vsub 0 -2
+VIN in 0 PULSE(0 1.4 5n 2n 2n 40n 100n)
+RB in b 2k
+Q1 c b e vsub qn 1.5 areac=2 m=3
+RE e 0 50
+RC vcc c 700
+RB2 c bp 5k
+Q2 cp bp vcc pnpl areab=2 m=4
+RL cp 0 1.5k
+.model qn npn(is=1e-16 bf=120 br=3 vaf=60 ikf=5m ise=1e-15 tf=0.2n tr=3n cje=0.6p cjc=0.4p xcjc=0.6 cjs=1.2p vjs=0.6 mjs=0.4 iss=1e-17 ns=1.1 rb=100 rbm=20 rc=15 re=2)
+.model pnpl pnp(is=5e-16 bf=40 cje=0.5p cjc=0.3p cjs=0.8p tf=1n iss=2e-17 rb=50)
+.tran 0.2n 100n
+.end
