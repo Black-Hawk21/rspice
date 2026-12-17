@@ -204,6 +204,16 @@ impl VbicModel {
         }
     }
 
+    /// Every parameter that has an effect (not self-heating or version
+    /// numbers), with its value.
+    pub fn values(&self) -> impl Iterator<Item = (&'static str, f64)> + '_ {
+        PARAMS
+            .iter()
+            .zip(&self.p)
+            .map(|(&(k, _), &v)| (k, v))
+            .filter(|(k, _)| !["rth", "cth", "vers", "vref"].contains(k))
+    }
+
     /// Value of the parameter called `name`.
     pub fn get(&self, name: &str) -> f64 {
         self.p[PARAMS

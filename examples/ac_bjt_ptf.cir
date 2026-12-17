@@ -1,0 +1,14 @@
+Common-emitter stage with excess phase (PTF), M and a PNP load
+VCC vcc 0 5
+VIN in 0 DC 0.75 AC 1
+RS in b 200
+Q1 c b e qn 2 m=2
+RE e 0 20
+Q2 c bp vcc qp
+VBP bp 0 4.28
+RL c 0 5k
+CL c 0 0.1p
+.model qn NPN(IS=2e-16 BF=120 VAF=60 VAR=8 IKF=20m RB=100 RBM=40 RC=10 RE=1 CJE=0.5p CJC=0.2p XCJC=0.4 TF=20p TR=1n XTF=2 VTF=3 ITF=20m PTF=35)
+.model qp PNP(IS=1e-16 BF=60 VAF=40 CJE=0.4p CJC=0.3p TF=50p PTF=60)
+.ac dec 10 1meg 50g
+.end

@@ -332,3 +332,73 @@ fn diode_multiplier_is_parallel_devices() {
     assert!((got - fd).abs() < 1e-3 * fd.abs(), "{got} {fd}");
     assert!(rspice::netlist::parse(&deck("D1 a 0 dm M=-1", ".op")).is_err());
 }
+
+/// Collector current (through `vc`) of a BJT driven by `vb`, with `ptf`.
+fn ptf_deck(ptf: f64, vb: &str, analysis: &str) -> rspice::circuit::Circuit {
+    let deck = format!(
+        "ptf\nvc c 0 3\nvb b 0 {vb}\nq1 c b 0 qn\n\
+         .model qn npn(is=1e-16 bf=100 tf=0.1n ptf={ptf})\n{analysis}\n.end\n"
+    );
+    let c = rspice::netlist::parse(&deck).unwrap();
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    c
+}
+
+/// Excess phase turns the transconductance by PTF degrees at
+/// `f = 1 / (2 pi TF)`, and leaves its magnitude.
+#[test]
+fn excess_phase_rotates_gm() {
+    let f = 1.0 / (2.0 * std::f64::consts::PI * 0.1e-9);
+    let ic = |ptf| {
+        let c = ptf_deck(ptf, "0.7 ac 1", &format!(".ac lin 1 {f:e} {f:e}"));
+        rspice::analysis::ac::ac(&c)
+            .unwrap()
+            .signal("i(vc)")
+            .unwrap()[0]
+    };
+    let (plain, late) = (ic(0.0), ic(30.0));
+    let phase = |z: rspice::complex::Complex| z.im.atan2(z.re).to_degrees();
+    assert!((late.abs() / plain.abs() - 1.0).abs() < 1e-9);
+    assert!((phase(plain) - phase(late) - 30.0).abs() < 1e-6);
+}
+
+/// In a transient the collector current follows a slow ramp of the base
+/// drive late by PTF times TF (the filter's group delay), and settles to
+/// the undelayed value.
+#[test]
+fn excess_phase_delays_the_transient() {
+    let run = |ptf| {
+        let vb = "pulse(0.70 0.71 1n 10n 1n 100n)";
+        let mut c = ptf_deck(ptf, vb, ".tran 5p 20n 0 5p");
+        c.options.reltol = 1e-8;
+        rspice::analysis::tran::transient(&c).unwrap()
+    };
+    let (plain, late) = (run(0.0), run(90.0));
+    let delay = 90f64.to_radians() * 0.1e-9;
+    let at = |w: &rspice::analysis::Waveforms, t: f64| w.at("i(vc)", t).unwrap();
+    let swing = at(&plain, 11e-9) - at(&plain, 0.5e-9);
+    for t in [4e-9, 6e-9, 9e-9] {
+        let err = at(&late, t) - at(&plain, t - delay);
+        assert!((err / swing).abs() < 1e-3, "{t:e}: {}", err / swing);
+        assert!(((at(&late, t) - at(&plain, t)) / swing).abs() > 5e-3);
+    }
+    // 9 ns into the flat top.
+    let settled = at(&late, 20e-9) / at(&plain, 20e-9);
+    assert!((settled - 1.0).abs() < 1e-6, "{settled}");
+}
+
+/// `.pz` leaves the delay out, as ngspice does.
+#[test]
+fn excess_phase_does_not_change_poles() {
+    let pz = |ptf: &str| {
+        let deck = format!(
+            "pz\nvcc vcc 0 5\nvb in 0 0.7 ac 1\nrb in b 1k\nrc vcc c 1k\nq1 c b 0 qn\n\
+             .model qn npn(is=1e-16 cje=1p cjc=1p tf=0.1n {ptf})\n\
+             .pz in 0 c 0 vol pz\n.end\n"
+        );
+        rspice::analysis::pz::pz(&rspice::netlist::parse(&deck).unwrap()).unwrap()
+    };
+    let plain = pz("");
+    assert!(!plain.poles.is_empty());
+    assert_eq!(plain, pz("ptf=60"));
+}

@@ -1,0 +1,12 @@
+Noise of a common-emitter stage with excess phase (PTF) and emitter feedback
+VCC vcc 0 5
+VIN in 0 DC 0.8 AC 1
+RS in b 300
+Q1 c b e qn
+RE e 0 50
+RC vcc c 1k
+RF c b 20k
+CL c 0 0.2p
+.model qn NPN(IS=2e-16 BF=120 VAF=60 RB=100 CJE=0.5p CJC=0.2p TF=40p PTF=50 KF=1e-15)
+.noise v(c) VIN dec 5 1meg 10g 1
+.end

@@ -648,13 +648,7 @@ fn parse_device(
         b'm' if vdmos => &["m"],
         b'm' => &["l", "w", "ad", "as", "pd", "ps", "nrd", "nrs", "m"],
         b'j' => &["m", "ic-vds", "ic-vgs"],
-        b'q' if card
-            .params
-            .iter()
-            .any(|(k, v)| k == "level" && (*v == 4.0 || *v == 9.0)) =>
-        {
-            &["m"]
-        }
+        b'q' if card.is_vbic() => &["m"],
         b'q' => &["areab", "areac", "m"],
         _ => &["m"],
     };
@@ -685,13 +679,56 @@ fn parse_device(
             c.warnings.push(w);
         }
     }
-    let mut nodes = nodes;
-    match &kind {
+    let placement = Placement {
+        temp: inst_temp,
+        dtemp,
+        off,
+    };
+    let nodes = expand_device(c, &name, &source, &kind, nodes, substrate, &placement)
+        .map_err(|e| err(line, e))?;
+    let mut dev = Device::new(name, nodes, kind).map_err(|e| err(line, e))?;
+    dev.temp = inst_temp;
+    dev.dtemp = dtemp;
+    dev.off = off;
+    dev.source = Some(Box::new(source));
+    c.devices.push(dev);
+    Ok(())
+}
+
+/// Instance temperature settings and `OFF` of a device line.
+pub(crate) struct Placement {
+    pub temp: Option<f64>,
+    pub dtemp: f64,
+    pub off: bool,
+}
+
+/// Add the linear parts around a device to `c`: series resistors with
+/// their internal nodes, VBIC's overlap capacitors, a VDMOS's shunt
+/// resistor and body diode. `nodes` are the nodes of its line and
+/// `substrate` a BJT's; returns the terminal nodes of the device itself.
+/// The parts are named `name#part`, by which `.sens` finds them again after
+/// perturbing a parameter they depend on.
+pub(crate) fn expand_device(
+    c: &mut Circuit,
+    name: &str,
+    source: &crate::devices::DeviceSource,
+    kind: &DeviceKind,
+    mut nodes: Vec<usize>,
+    substrate: usize,
+    placement: &Placement,
+) -> Result<Vec<usize>, String> {
+    let keys = &source.keys;
+    let &Placement {
+        temp: inst_temp,
+        dtemp,
+        off,
+    } = placement;
+    match kind {
         DeviceKind::Diode(d) => {
             let m = &d.model;
             // `area` includes M.
             let r = m.rs / d.area;
-            nodes[0] = series_resistor(c, &name, nodes[0], "internal", "rs", r);
+            nodes[0] = series_resistor(c, name, nodes[0], "internal", "rs", r);
             series_temp(c, r, (m.trs1, m.trs2), m.tnom, inst_temp, dtemp);
         }
         DeviceKind::Bjt(b) => {
@@ -699,9 +736,9 @@ fn parse_device(
             // ngspice: conductances AREA / RC and AREA / RE, times M.
             let scale = b.area * b.m;
             let (rc, re) = (m.rc / scale, m.re / scale);
-            nodes[0] = series_resistor(c, &name, nodes[0], "collcx", "rc", rc);
+            nodes[0] = series_resistor(c, name, nodes[0], "collcx", "rc", rc);
             series_temp(c, rc, (m.trc1, m.trc2), m.tnom, inst_temp, dtemp);
-            nodes[2] = series_resistor(c, &name, nodes[2], "emitter", "re", re);
+            nodes[2] = series_resistor(c, name, nodes[2], "emitter", "re", re);
             series_temp(c, re, (m.tre1, m.tre2), m.tnom, inst_temp, dtemp);
             // Terminals: c b e, external base (the base itself without
             // RB), substrate.
@@ -726,23 +763,23 @@ fn parse_device(
             let squares = if md.level == 6 { 0.0 } else { 1.0 };
             let rd = series(md.rd, keys.get("nrd").copied().unwrap_or(squares));
             let rs = series(md.rs, keys.get("nrs").copied().unwrap_or(squares));
-            nodes[0] = series_resistor(c, &name, nodes[0], "drain", "rd", rd);
+            nodes[0] = series_resistor(c, name, nodes[0], "drain", "rd", rd);
             series_temp(c, rd, (0.0, 0.0), None, inst_temp, dtemp);
-            nodes[2] = series_resistor(c, &name, nodes[2], "source", "rs", rs);
+            nodes[2] = series_resistor(c, name, nodes[2], "source", "rs", rs);
             series_temp(c, rs, (0.0, 0.0), None, inst_temp, dtemp);
         }
         DeviceKind::Jfet(j) => {
             // ngspice: conductance 1/RD times area times M.
             let scale = j.area * j.m;
-            nodes[0] = series_resistor(c, &name, nodes[0], "drain", "rd", j.model.rd / scale);
+            nodes[0] = series_resistor(c, name, nodes[0], "drain", "rd", j.model.rd / scale);
             series_temp(c, j.model.rd / scale, (0.0, 0.0), None, inst_temp, dtemp);
-            nodes[2] = series_resistor(c, &name, nodes[2], "source", "rs", j.model.rs / scale);
+            nodes[2] = series_resistor(c, name, nodes[2], "source", "rs", j.model.rs / scale);
             series_temp(c, j.model.rs / scale, (0.0, 0.0), None, inst_temp, dtemp);
         }
         DeviceKind::Bsim3(m) => {
             let (rd, rs) = m.series_resistances();
-            nodes[0] = series_resistor(c, &name, nodes[0], "drain", "rd", rd);
-            nodes[2] = series_resistor(c, &name, nodes[2], "source", "rs", rs);
+            nodes[0] = series_resistor(c, name, nodes[0], "drain", "rd", rd);
+            nodes[2] = series_resistor(c, name, nodes[2], "source", "rs", rs);
         }
         DeviceKind::Vbic(q) => {
             // ngspice: RCX, RBX, RE, RS divided by AREA * M, with power-law
@@ -754,7 +791,7 @@ fn parse_device(
             let tnom = Some(p[0] + crate::devices::temp::CELSIUS0);
             let dt = dtemp + p[105];
             let mut series = |node, suffix, rname, r: f64, x: f64| {
-                let n = series_resistor(c, &name, node, suffix, rname, r);
+                let n = series_resistor(c, name, node, suffix, rname, r);
                 if r > 0.0 {
                     c.resistor_temps.push(ResistorTemp {
                         element: c.elements.len() - 1,
@@ -807,10 +844,10 @@ fn parse_device(
             });
             let tnom = md.tnom;
             let rg = md.rg / v.m;
-            nodes[1] = series_resistor(c, &name, nodes[1], "gate", "rg", rg);
+            nodes[1] = series_resistor(c, name, nodes[1], "gate", "rg", rg);
             series_temp(c, rg, (md.trg1, md.trg2), tnom, inst_temp, dtemp);
             let rs = md.rs / v.m;
-            nodes[2] = series_resistor(c, &name, s, "source", "rs", rs);
+            nodes[2] = series_resistor(c, name, s, "source", "rs", rs);
             series_temp(c, rs, (md.trs1, md.trs2), tnom, inst_temp, dtemp);
             if md.rd > 0.0 {
                 nodes[0] = c.node(&format!("{}#drain", name));
@@ -818,10 +855,10 @@ fn parse_device(
             nodes.push(d);
             nodes.push(s);
             let rb = md.rb / v.m;
-            let anode = series_resistor(c, &name, s, "body", "rb", rb);
+            let anode = series_resistor(c, name, s, "body", "rb", rb);
             series_temp(c, rb, (md.trb1, md.trb2), tnom, inst_temp, dtemp);
             let mut w = Vec::new();
-            let card = md.body_diode_card(&name);
+            let card = md.body_diode_card(name);
             let mut diode = Diode::nominal(DiodeModel::from_card(&card, &mut w), v.m);
             diode.quiet = true;
             // The diode points from source to drain in n-channel devices.
@@ -830,21 +867,14 @@ fn parse_device(
             } else {
                 vec![d, anode]
             };
-            let mut body = Device::new(format!("{}#body", name), ends, DeviceKind::Diode(diode))
-                .map_err(|e| err(line, e))?;
+            let mut body = Device::new(format!("{}#body", name), ends, DeviceKind::Diode(diode))?;
             body.temp = inst_temp;
             body.dtemp = dtemp;
             body.off = off;
             c.devices.push(body);
         }
     }
-    let mut dev = Device::new(name, nodes, kind).map_err(|e| err(line, e))?;
-    dev.temp = inst_temp;
-    dev.dtemp = dtemp;
-    dev.off = off;
-    dev.source = Some(Box::new(source));
-    c.devices.push(dev);
-    Ok(())
+    Ok(nodes)
 }
 
 /// The device kind (at its card's nominal temperature) from its card and
@@ -867,11 +897,7 @@ pub(crate) fn build_device_kind(
             d.m = m;
             DeviceKind::Diode(d)
         }
-        b'q' if card
-            .params
-            .iter()
-            .any(|(k, v)| k == "level" && (*v == 4.0 || *v == 9.0)) =>
-        {
+        b'q' if card.is_vbic() => {
             let m = keys.get("m").copied().unwrap_or(1.0);
             if m <= 0.0 {
                 return Err(format!("VBIC '{}': M must be positive", name));

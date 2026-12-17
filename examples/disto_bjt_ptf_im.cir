@@ -1,0 +1,11 @@
+Intermodulation of a common-emitter stage with excess phase (PTF)
+Vcc vcc 0 5
+Vin in 0 DC 0.8 DISTOF1 0.01 DISTOF2 0.008 30
+Rs in b 200
+Q1 c b e qn m=2
+Re e 0 40
+Rc vcc c 500
+Cl c 0 0.2p
+.model qn npn(is=2e-16 bf=120 vaf=60 var=10 ikf=30m rb=80 cje=0.5p cjc=0.2p tf=30p ptf=50)
+.disto dec 3 10meg 10g 0.8
+.end

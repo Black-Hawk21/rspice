@@ -18,7 +18,7 @@ use super::dual::Dual;
 use super::mosfet::{fetlim, limvds};
 use super::temp;
 use super::{
-    cap_between, read_params, scatter, Eval, ModelCard, ModelType, NoiseSource, BOLTZ, GMIN,
+    cap_between, read_params, scatter, Eval, Mat, ModelCard, ModelType, NoiseSource, BOLTZ, GMIN,
     MAX_TERMINALS, TEMPERATURE_AND_NOISE,
 };
 
@@ -241,6 +241,67 @@ impl VdmosModel {
         }
     }
 
+    /// Every parameter with its value, TNOM (K) and those that only count
+    /// when given left out if they are not.
+    pub fn values(&self) -> Vec<(&'static str, f64)> {
+        let mut v = vec![
+            ("vto", self.vto),
+            ("kp", self.kp),
+            ("phi", self.phi),
+            ("lambda", self.lambda),
+            ("theta", self.theta),
+            ("rd", self.rd),
+            ("rs", self.rs),
+            ("rg", self.rg),
+            ("mtriode", self.mtriode),
+            ("subshift", self.subshift),
+            ("ksubthres", self.ksubthres),
+            ("tcvth", self.tcvth),
+            ("mu", self.mu),
+            ("texp1", self.texp1),
+            ("trd1", self.trd1),
+            ("trd2", self.trd2),
+            ("trg1", self.trg1),
+            ("trg2", self.trg2),
+            ("trs1", self.trs1),
+            ("trs2", self.trs2),
+            ("trb1", self.trb1),
+            ("trb2", self.trb2),
+            ("tksubthres1", self.tksubthres1),
+            ("tksubthres2", self.tksubthres2),
+            ("cgdmin", self.cgdmin),
+            ("cgdmax", self.cgdmax),
+            ("a", self.a),
+            ("cgs", self.cgs),
+            ("is", self.is),
+            ("n", self.n),
+            ("rb", self.rb),
+            ("tt", self.tt),
+            ("cjo", self.cjo),
+            ("vj", self.vj),
+            ("m", self.mj),
+            ("fc", self.fc),
+            ("ibv", self.ibv),
+            ("nbv", self.nbv),
+            ("eg", self.eg),
+            ("xti", self.xti),
+            ("kf", self.kf),
+            ("af", self.af),
+        ];
+        // RQ and VQ only act together.
+        if self.qs {
+            v.extend([("rq", self.rq), ("vq", self.vq)]);
+        }
+        let given = [
+            ("rds", self.rds),
+            ("texp0", self.texp0),
+            ("bv", self.bv),
+            ("tnom", self.tnom),
+        ];
+        v.extend(given.into_iter().filter_map(|(k, x)| Some((k, x?))));
+        v
+    }
+
     /// The body diode's card: a diode from source (anode, through RB) to
     /// drain with the VDMOS junction parameters.
     pub fn body_diode_card(&self, name: &str) -> ModelCard {
@@ -375,6 +436,31 @@ impl Vdmos {
         } else {
             0.0
         }
+    }
+
+    /// The part of the conductance matrix that [`Vdmos::eval`] leaves out,
+    /// as ngspice: how the quasi-saturation drain resistance changes with
+    /// the external drain-source voltage. `.sens` adds it, since its
+    /// results are only as exact as the Jacobian.
+    pub fn quasi_saturation_slope(&self, v: &[f64; MAX_TERMINALS]) -> Mat {
+        let mut g = Mat::default();
+        let md = &self.model;
+        let p = md.polarity;
+        let vdsn = p * (v[DX] - v[SX]);
+        if !md.qs || p * (v[D] - v[S]) < 0.0 {
+            return g;
+        }
+        let vq = md.vq.abs();
+        let rd = self.rd + self.rq * (vdsn / (vdsn + vq));
+        if rd > 0.0 {
+            let drd = self.rq * vq / ((vdsn + vq) * (vdsn + vq));
+            let slope = -drd / (rd * rd) * p * (v[DX] - v[D]);
+            for (t, s) in [(DX, slope), (D, -slope)] {
+                g[t][DX] += s;
+                g[t][SX] -= s;
+            }
+        }
+        g
     }
 
     /// Gate-drain capacitance at `vgd` (`DevCapVDMOS`, full value).

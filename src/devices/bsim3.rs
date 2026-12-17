@@ -205,6 +205,52 @@ pub struct Bsim3Model {
     given: HashSet<String>,
 }
 
+/// Defaults that depend on other parameters (b3set.c), for those not
+/// `given`, except `keep`.
+fn derive_defaults(p: &mut HashMap<String, f64>, given: &HashSet<String>, keep: Option<&str>) {
+    let free = |k: &str| !given.contains(k) && keep != Some(k);
+    let derived = [
+        ("toxm", "tox"),
+        ("dsub", "drout"),
+        ("llc", "ll"),
+        ("lwc", "lw"),
+        ("lwlc", "lwl"),
+        ("wlc", "wl"),
+        ("wwc", "ww"),
+        ("wwlc", "wwl"),
+        ("dwc", "wint"),
+        ("dlc", "lint"),
+        ("cjswg", "cjsw"),
+        ("pbswg", "pbsw"),
+        ("mjswg", "mjsw"),
+    ];
+    for (k, from) in derived {
+        if free(k) {
+            let v = p[from];
+            p.insert(k.to_string(), v);
+        }
+    }
+    let tox = p["tox"];
+    let cox = EPSOX / tox;
+    if free("cf") {
+        p.insert("cf".into(), 2.0 * EPSOX / PI * (1.0 + 0.4e-6 / tox).ln());
+    }
+    for (ov, side) in [("cgdo", "cgdl"), ("cgso", "cgsl")] {
+        if free(ov) {
+            let v = if given.contains("dlc") && p["dlc"] > 0.0 {
+                p["dlc"] * cox - p[side]
+            } else {
+                0.6 * p["xj"] * cox
+            };
+            p.insert(ov.into(), v);
+        }
+    }
+    if free("cgbo") {
+        let v = 2.0 * p["dwc"] * cox;
+        p.insert("cgbo".into(), v);
+    }
+}
+
 impl Bsim3Model {
     pub fn from_card(card: &ModelCard, warnings: &mut Vec<String>) -> Result<Bsim3Model, String> {
         let nmos = card.kind != ModelType::Pmos;
@@ -292,48 +338,7 @@ impl Bsim3Model {
             p.entry(k.to_string())
                 .or_insert_with(|| binned_default(k, nmos, mobmod));
         }
-        // Defaults that depend on other parameters (b3set.c).
-        let get = |p: &HashMap<String, f64>, k: &str| p[k];
-        let derived = [
-            ("toxm", "tox"),
-            ("dsub", "drout"),
-            ("llc", "ll"),
-            ("lwc", "lw"),
-            ("lwlc", "lwl"),
-            ("wlc", "wl"),
-            ("wwc", "ww"),
-            ("wwlc", "wwl"),
-            ("dwc", "wint"),
-            ("dlc", "lint"),
-            ("cjswg", "cjsw"),
-            ("pbswg", "pbsw"),
-            ("mjswg", "mjsw"),
-        ];
-        for (k, from) in derived {
-            if !given.contains(k) {
-                let v = get(&p, from);
-                p.insert(k.to_string(), v);
-            }
-        }
-        let tox = p["tox"];
-        let cox = EPSOX / tox;
-        if !given.contains("cf") {
-            p.insert("cf".into(), 2.0 * EPSOX / PI * (1.0 + 0.4e-6 / tox).ln());
-        }
-        for (ov, side) in [("cgdo", "cgdl"), ("cgso", "cgsl")] {
-            if !given.contains(ov) {
-                let v = if given.contains("dlc") && p["dlc"] > 0.0 {
-                    p["dlc"] * cox - p[side]
-                } else {
-                    0.6 * p["xj"] * cox
-                };
-                p.insert(ov.into(), v);
-            }
-        }
-        if !given.contains("cgbo") {
-            let v = 2.0 * p["dwc"] * cox;
-            p.insert("cgbo".into(), v);
-        }
+        derive_defaults(&mut p, &given, None);
         // TNOM in kelvin; NaN (not given) takes the circuit's TNOM.
         let tnom = p["tnom"] + 273.15;
         p.insert("tnom".into(), tnom);
@@ -377,6 +382,43 @@ impl Bsim3Model {
             p,
             given,
         })
+    }
+
+    /// Every numeric parameter with the value the model uses it at (TNOM
+    /// in kelvin, NaN when not given). Left out are model selectors, and
+    /// the defaults of VTH0 and NCH where the model derives them from other
+    /// parameters instead.
+    pub fn values(&self) -> impl Iterator<Item = (&str, f64)> {
+        const SELECTORS: &[&str] = &[
+            "mobmod", "binunit", "capmod", "nqsmod", "acm", "xpart", "noimod",
+        ];
+        self.p
+            .iter()
+            .map(|(k, v)| (k.as_str(), *v))
+            .filter(|(k, _)| {
+                let derived = match *k {
+                    "vth0" => !self.g("vth0"),
+                    "nch" => !self.g("nch") && self.g("gamma1"),
+                    _ => false,
+                };
+                !derived && !SELECTORS.contains(k)
+            })
+    }
+
+    /// Whether the card gives parameter `k`.
+    pub fn is_given(&self, k: &str) -> bool {
+        self.g(k)
+    }
+
+    /// Change the value of a parameter the card does not give, without
+    /// making it a given one: that would change how other parameters are
+    /// derived (a given K1 turns off the doping-based K1 and K2, a given
+    /// DLC changes the default of CGDO, ...). Defaults that follow `k`
+    /// (DSUB follows DROUT) do change. The device must then be rebuilt with
+    /// [`Bsim3::at_temp`].
+    pub fn set_default(&mut self, k: &str, v: f64) {
+        self.p.insert(k.to_string(), v);
+        derive_defaults(&mut self.p, &self.given, Some(k));
     }
 
     fn g(&self, k: &str) -> bool {

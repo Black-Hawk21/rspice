@@ -20,6 +20,7 @@ use super::mna::Layout;
 use super::{AcResult, SimError};
 use crate::circuit::{AcVariation, Circuit, ElementKind, NodeId};
 use crate::complex::Complex;
+use crate::devices::bjt::VBE_DELAYED;
 use crate::devices::{terminal_voltages, Device, Mat, MAX_TERMINALS};
 use crate::linalg::Lu;
 use std::f64::consts::PI;
@@ -106,9 +107,13 @@ pub enum DistoResult {
 const H: f64 = 2e-5;
 
 /// Conductance and capacitance (with Meyer) matrices of `d` at terminal
-/// voltages `v`.
+/// voltages `v`. A BJT with excess phase has one more unknown, its delayed
+/// base-emitter voltage ([`VBE_DELAYED`]).
 fn matrices(d: &Device, v: &[f64; MAX_TERMINALS]) -> (Mat, Mat) {
-    let e = d.eval(v);
+    let mut e = d.eval(v);
+    if let Some(q) = d.excess_phase() {
+        q.delayed_conductances(&mut e, v);
+    }
     let mut c = e.c;
     for (row, m) in c.iter_mut().zip(e.meyer) {
         for (a, b) in row.iter_mut().zip(m) {
@@ -249,6 +254,10 @@ impl Tone {
         for (k, &n) in d.nodes.iter().enumerate() {
             v[k] = voltage(&self.x, n);
         }
+        if let Some(q) = d.excess_phase() {
+            let (sin, cos) = (self.w * q.excess_delay()).sin_cos();
+            v[VBE_DELAYED] = (v[1] - v[2]) * Complex::new(cos, -sin);
+        }
         v
     }
 }
@@ -282,8 +291,12 @@ fn nonlinear_rhs(
     b: &mut [Complex],
 ) {
     for d in &c.devices {
-        let n = d.nodes.len();
-        let v0 = terminal_voltages(d, op);
+        let mut n = d.nodes.len();
+        let mut v0 = terminal_voltages(d, op);
+        if d.excess_phase().is_some() {
+            n = VBE_DELAYED + 1;
+            v0[VBE_DELAYED] = v0[1] - v0[2];
+        }
         let (g0, c0) = matrices(d, &v0);
         let dd = DevDeriv { d, v0, g0, c0, n };
         let mut cur = [Complex::ZERO; MAX_TERMINALS];

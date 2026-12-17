@@ -117,6 +117,15 @@ impl ModelCard {
             .iter()
             .any(|(k, v)| k == "level" && (*v == 8.0 || *v == 49.0))
     }
+
+    /// BJT card selecting VBIC (LEVEL=4 or 9).
+    pub fn is_vbic(&self) -> bool {
+        matches!(self.kind, ModelType::Npn | ModelType::Pnp)
+            && self
+                .params
+                .iter()
+                .any(|(k, v)| k == "level" && (*v == 4.0 || *v == 9.0))
+    }
 }
 
 /// Build a typed parameter set: `defaults` are overridden by the card;
@@ -322,6 +331,14 @@ impl Device {
         e
     }
 
+    /// The BJT inside, if it has excess phase.
+    pub fn excess_phase(&self) -> Option<&bjt::Bjt> {
+        match &self.kind {
+            DeviceKind::Bjt(b) if b.excess_delay() != 0.0 => Some(b),
+            _ => None,
+        }
+    }
+
     /// Terminal pairs of the junctions that carry GMIN.
     fn junctions(&self) -> &'static [(usize, usize)] {
         match &self.kind {
@@ -436,6 +453,19 @@ pub struct SmallSignal {
     pub nodes: Vec<NodeId>,
     pub g: Mat,
     pub c: Mat,
+    /// Part of `g` that acts with a delay (a BJT's excess phase).
+    pub delayed: Option<DelayedGm>,
+}
+
+/// A transconductance of the small-signal model whose control acts after
+/// `delay` seconds: the current `gm * (v(ctl.0) - v(ctl.1))` from terminal
+/// `out.0` to `out.1` is multiplied by `exp(-jw delay)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DelayedGm {
+    pub out: (usize, usize),
+    pub ctl: (usize, usize),
+    pub gm: f64,
+    pub delay: f64,
 }
 
 /// Linearise every device at the solution `x` (as returned by the DC
@@ -456,6 +486,10 @@ pub fn small_signal(c: &Circuit, x: &[f64]) -> Vec<SmallSignal> {
                 nodes: d.nodes.clone(),
                 g: e.g,
                 c: cap,
+                delayed: match &d.kind {
+                    DeviceKind::Bjt(b) => b.delayed_gm(&v),
+                    _ => None,
+                },
             }
         })
         .collect()

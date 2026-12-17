@@ -136,11 +136,11 @@ fn pencil(c: &Circuit, layout: &Layout, op: &[f64]) -> (Dense, Dense) {
     let mut g = Dense::zeros(n);
     let mut cm = Dense::zeros(n);
     // Every element is affine in jw: Y(j0) = G, Y(j1) = G + jC.
-    let (y0, _) = layout.ac_system(c, op, 0.0);
+    let (y0, _) = layout.ac_system_undelayed(c, op, 0.0);
     for (r, k, v) in y0.entries() {
         *g.at_mut(r, k) += v.re;
     }
-    let (y1, _) = layout.ac_system(c, op, 1.0);
+    let (y1, _) = layout.ac_system_undelayed(c, op, 1.0);
     for (r, k, v) in y1.entries() {
         *cm.at_mut(r, k) += v.im;
     }

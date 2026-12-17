@@ -14,6 +14,7 @@
 
 use super::mna::{Layout, Step};
 use crate::circuit::Circuit;
+use crate::devices::bjt::ExcessStep;
 use crate::devices::switch::{FirstMode, SwitchStates};
 use crate::devices::{terminal_voltages, Eval, Mat, MAX_TERMINALS};
 use crate::linalg::{Lu, Matrix};
@@ -42,6 +43,9 @@ pub struct ChargeHistory {
     pub qlte_meyer: [f64; MAX_TERMINALS],
     /// `qm` at the accepted point before this one (for the predictor).
     pub qm_prev: [f64; MAX_TERMINALS],
+    /// Delayed forward transport current of a BJT with excess phase (PTF)
+    /// at this accepted point and the one before it (ngspice's `cexbc`).
+    pub excess: [f64; 2],
 }
 
 /// Meyer capacitances averaged over a step.
@@ -131,6 +135,24 @@ pub fn charge_history(c: &Circuit, x: &[f64], integ: Integration) -> Vec<ChargeH
         .map(|(k, d)| {
             let v = terminal_voltages(d, x);
             let e = d.eval(&v);
+            let excess = match (d.excess_phase(), integ) {
+                (None, _) => [0.0; 2],
+                (Some(q), Integration::Dc) => [q.excess_start(&v); 2],
+                (
+                    Some(q),
+                    Integration::Tran {
+                        step, hist, xfact, ..
+                    },
+                ) => {
+                    let past = hist[k].excess;
+                    let filter = ExcessStep {
+                        h: step.h,
+                        ratio: xfact,
+                        past,
+                    };
+                    [q.excess_filter(&v, &filter).v, past[0]]
+                }
+            };
             let qm_prev = match integ {
                 Integration::Tran { hist, .. } => hist[k].qm,
                 Integration::Dc => [0.0; MAX_TERMINALS],
@@ -173,6 +195,7 @@ pub fn charge_history(c: &Circuit, x: &[f64], integ: Integration) -> Vec<ChargeH
                 qlte,
                 qlte_meyer,
                 qm_prev,
+                excess,
             }
         })
         .collect()
@@ -306,7 +329,21 @@ fn newton_counted(
             };
             last[k] = Some(vl);
             limited_any |= limited;
-            let e = d.eval(&vl);
+            let mut e = d.eval(&vl);
+            if let (
+                Some(q),
+                Integration::Tran {
+                    step, hist, xfact, ..
+                },
+            ) = (d.excess_phase(), integ)
+            {
+                let filter = ExcessStep {
+                    h: step.h,
+                    ratio: xfact,
+                    past: hist[k].excess,
+                };
+                q.delay_transport(&mut e, &vl, &filter);
+            }
             let mut i = e.i;
             let mut g = e.g;
             if let Integration::Tran {

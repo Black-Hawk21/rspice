@@ -476,6 +476,27 @@ impl Layout {
     /// full real solution vector from the `.op` solve, same layout). Every
     /// element contributes through [`stamp_ac`].
     pub fn ac_system(&self, c: &Circuit, op: &[f64], omega: f64) -> (CMatrix, Vec<Complex>) {
+        self.linearised(c, op, omega, true)
+    }
+
+    /// [`Layout::ac_system`] without the BJTs' excess phase, so that it is
+    /// affine in `jw`: the system of `.pz`, where ngspice leaves it out.
+    pub fn ac_system_undelayed(
+        &self,
+        c: &Circuit,
+        op: &[f64],
+        omega: f64,
+    ) -> (CMatrix, Vec<Complex>) {
+        self.linearised(c, op, omega, false)
+    }
+
+    fn linearised(
+        &self,
+        c: &Circuit,
+        op: &[f64],
+        omega: f64,
+        delays: bool,
+    ) -> (CMatrix, Vec<Complex>) {
         let mut m: CMatrix = self.blank(c);
         let mut b = vec![Complex::ZERO; self.size];
         let mut st = AcStamper {
@@ -496,6 +517,18 @@ impl Layout {
                         st.entry(r, k, y);
                     }
                 }
+            }
+            if let Some(d) = ss.delayed.filter(|_| delays) {
+                // gm (exp(-jw delay) - 1) on top of the gm in `ss.g`.
+                let (sin, cos) = (omega * d.delay).sin_cos();
+                let n = &ss.nodes;
+                st.transadmittance(
+                    n[d.out.0],
+                    n[d.out.1],
+                    n[d.ctl.0],
+                    n[d.ctl.1],
+                    Complex::new(d.gm * (cos - 1.0), -d.gm * sin),
+                );
             }
         }
         (self.finish(c, m), b)

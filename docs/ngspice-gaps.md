@@ -6,21 +6,14 @@ Collected from every round below; the history after this list is kept as
 written. Ordered roughly from least to most work.
 
 **Missing features**
-1. BJT excess phase `PTF` (warning only): ngspice filters the transport
-   current through a second-order Bessel network in transients (`bjtload.c`,
-   using the last two time points) and shifts its phase in AC.
-2. `.sens` parameters of BSIM3, VBIC and VDMOS devices are not listed (the
-   rebuild-from-card machinery is generic; mostly parameter tables needed).
-   Note ngspice 42's own device sensitivities are wrong in several places,
-   so tests would compare against finite differences.
-3. MESFET `Z` (Statz) and the other row-20 devices: HFET, HiSIM, BSIM-SOI,
+1. MESFET `Z` (Statz) and the other row-20 devices: HFET, HiSIM, BSIM-SOI,
    HICUM.
-4. Self-heating: VDMOS (`RTHJC`, `RTHCA`, `CTHJ`, thermal nodes `tj`, `tc`,
+2. Self-heating: VDMOS (`RTHJC`, `RTHCA`, `CTHJ`, thermal nodes `tj`, `tc`,
    `THERMAL` flag) and VBIC (`RTH`, `CTH`, `vbic_4T_et_cf_fj`); both now run
    isothermally with a warning.
-5. BSIM3 `NQSMOD=1` and `ACM>0`.
-6. BSIM4 (row 16, ~23000 lines in ngspice).
-7. `.step`-like parameter sweeps (row 26), `.sp` and `.pss` (row 27);
+3. BSIM3 `NQSMOD=1` and `ACM>0`.
+4. BSIM4 (row 16, ~23000 lines in ngspice).
+5. `.step`-like parameter sweeps (row 26), `.sp` and `.pss` (row 27);
    `.control` scripting, XSPICE, CIDER (row 28, out of scope for now).
 
 **Known differences from ngspice still open** (details under "Known model
@@ -41,11 +34,37 @@ gaps" at the end)
   COMPACTREL). COMPACTABS is in V and A, not ngspice's V*s.
 
 **Intentional differences** (rspice is right where ngspice 42 has a bug, or
-does more): `.sens` of diode RS, MOSFET IS and levels 2/3/6/9; AC `.sens`;
+does more): `.sens` of diode RS, MOSFET IS, levels 2/3/6/9, BSIM3 and VBIC; AC `.sens`;
 VBIC Qbcx stamp (QCO with GAMM); `.disto` 2f1-f2 of MOS levels 1-3; `.disto`
 includes devices ngspice treats as linear (BSIM3, VBIC, MOS6); LTRA RLC
 convolution (two errors fixed); diode RS noise (ngspice scales by AREA
 twice); `.sens` with `U` lines.
+
+## PTF and the remaining `.sens` parameters (17 Dec 2026, second round)
+
+- BJT excess phase `PTF`: the delay is PTF (in radians) times TF. In
+  transients the forward transport current goes through Weil's second-order
+  filter as in `bjtload.c` (backward Euler whatever the integration method,
+  from the last two accepted points; no truncation-error check). In `.ac`,
+  `.noise` and AC `.sens` the transport transconductance is multiplied by
+  `exp(-jw delay)`, and `.disto` delays the voltage that drives the forward
+  current. `.pz` leaves the delay out, as ngspice does. At default
+  tolerances very fast BJT edges differ by about 1%, with and without PTF
+  (the second-to-last-iterate difference above); with tight ones by 1e-6.
+- `.sens` lists the parameters of BSIM3, VBIC and VDMOS. Values are those
+  the model uses, defaults included. Left out, unlike in ngspice: model
+  selectors, SOA limits, binning ranges, self-heating parameters, and the
+  defaults of VTH0 and NCH where BSIM3 derives them from other parameters.
+  ngspice 42 aborts on `.sens` with a VDMOS ("munmap_chunk(): invalid
+  pointer").
+- `.sens` errors fixed on the way: a parameter given by its SPICE2 name
+  (`VA`, `IK`, ...) had sensitivity 0, and a breakdown voltage's was off
+  when the diode conducts in breakdown (the check against round-off used
+  too large a step).
+- ngspice 42 bug found on the way: `.disto` of a BJT with AREA other than 1
+  scales CJE by AREA twice (`bjtdset.c`).
+- Open: `.noise` with an FSTOP that is not on the frequency grid runs to
+  FSTOP in rspice, ngspice stops at the last grid point before it.
 
 ## Small gaps closed (17 Dec 2026)
 
@@ -287,7 +306,7 @@ results; **port** = translate ngspice's C (BSD-3, attribution kept in the file).
 | # | Feature | ngspice | Plan |
 |---|---------|---------|------|
 | 21 | `.meas` / `.measure` (trig/targ, find/when, avg/rms/min/max/pp/integ/deriv) | frontend measure.c | **done**: ported (`src/analysis/meas.rs`; DERIV/ERR are unsupported in ngspice 42 too); `par('expr')` becomes a B source as in ngspice |
-| 22 | `.sens` (DC and AC sensitivity) | cktsens.c | **done** for element values (R, C, L, V, I, AC magnitudes) and semiconductor model/instance parameters (D, Q, J, M levels 1-3, 6, 9; not BSIM3, VBIC, VDMOS), ngspice's perturbation method; where ngspice 42's device sensitivities are wrong (diode RS, MOSFET IS, levels 2-9) the tests use finite differences. ngspice 42's AC sensitivities are wrong (checked against finite differences), so AC is tested against finite differences |
+| 22 | `.sens` (DC and AC sensitivity) | cktsens.c | **done** for element values (R, C, L, V, I, AC magnitudes) and semiconductor model/instance parameters (D, Q, J, M levels 1-3, 6, 9, and since 17 Dec BSIM3, VBIC, VDMOS), ngspice's perturbation method; where ngspice 42's device sensitivities are wrong (diode RS, MOSFET IS, levels 2-9) the tests use finite differences. ngspice 42's AC sensitivities are wrong (checked against finite differences), so AC is tested against finite differences |
 | 23 | `.pz` pole-zero | cktpzstr.c | **done**: ngspice's matrices (`cktpzset.c`, `cktpzld.c`, AC sources opened), roots by generalised eigenvalues instead of Muller's method; same roots and order as ngspice on the example decks |
 | 24 | `.disto` | distoan | **done**: Volterra expansion of every device's conductance and capacitance matrices (numerical second and third derivatives) instead of ngspice's per-device code; same frequencies (f2 fixed at FSTART F2OVERF1), scaling and results as ngspice for D, Q, J, M1 (2f1-f2 of M1-3: ngspice bug, not compared) |
 | 25 | `.dc TEMP` and `.dc` over parameters / model params | dctrcurv.c | `.dc TEMP` **done**; ngspice 42 cannot sweep a `.param` or model parameter in `.dc` either (only V, I, R, TEMP), so nothing to match |
@@ -301,16 +320,16 @@ results; **port** = translate ngspice's C (BSD-3, attribution kept in the file).
 - `T` lines into ringing nonlinear loads: the slope-change breakpoint test fires on 1e-10 V noise, so breakpoints can differ from ngspice (seen <0.5%).
 - MOSFET levels 1/3 with Meyer capacitances under `method=gear` (and trapezoidal at coarse steps): through fast edges at the maximum step, ngspice's truncation-error test shortens a step that ours accepts, giving up to about 1% difference; with a maximum step a few times smaller both agree.
 - Noise of the new elements (controlled sources are noiseless in ngspice too; switches have thermal noise of their resistance).
-- BJT: excess phase PTF is not modelled (warning).
 - Transients with BJTs or diodes differ from ngspice by up to 0.3% at the default RELTOL: ngspice keeps the charges of its second-to-last Newton iterate, rspice those of the converged solution (it is within 1e-6 of the RELTOL=1e-6 result). With tight tolerances both agree to about 1e-6.
-- `.sens`: AC values differ from ngspice 42's, which are wrong; BSIM3, VBIC and VDMOS parameters are not listed.
+- `.sens`: AC values differ from ngspice 42's, which are wrong.
 - Two MOSFETs sharing a drain node whose only capacitance is their Meyer gate-drain capacitance can still converge to a different transient than ngspice (one device on such a node now matches).
 - VDMOS, VBIC: no self-heating. ngspice's own VBIC transients with QCO and GAMM depend on the time step (its Qbcx stamp bug); rspice's do not.
 - Plain diodes with transit time: reverse-recovery ringing into an inductor differs from ngspice by about 1% (trapezoidal ringing phase).
 
 **Fixed since first listed** (kept as history):
 - BJT: ngspice 42 also puts GMIN across the substrate junction (internal collector to ground for a 3-terminal BJT); rspice had no substrate node, so a large `.options gmin` changed the collector current slightly differently (0.5 uA at GMIN = 1e-7 and 5 V). *Fixed 15 Dec: substrate node and junction with GMIN.*
-- `.sens`: only element values; ngspice also lists every semiconductor parameter. *Fixed 15 Dec for D, Q, J, M levels 1-3, 6, 9.*
+- `.sens`: only element values; ngspice also lists every semiconductor parameter. *Fixed 15 Dec for D, Q, J, M levels 1-3, 6, 9, and 17 Dec for BSIM3, VBIC and VDMOS.*
+- BJT: excess phase PTF was ignored with a warning. *Fixed 17 Dec.*
 - A MOSFET whose drain node has no capacitance other than its own Meyer gate-drain capacitance (a resistor-loaded switch with no load capacitor) could differ from ngspice by several percent at the switching edges (levels 1 and 2 alike). *Fixed 15 Dec (100-iteration floor, Meyer charge prediction, ngspice 42's `DEVqmeyer`); two such devices on one node still differ, see above.*
 - BJT: `M=` was not supported. *Fixed 17 Dec.*
 - Uniform RC line `U` was missing (row 20). *Fixed 17 Dec.*

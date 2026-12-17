@@ -1,5 +1,5 @@
 //! Bipolar junction transistor, Gummel-Poon model as in ngspice 42 (with
-//! the substrate junction; without excess phase):
+//! the substrate junction and excess phase PTF):
 //! `Qname collector base emitter [substrate] model [area] [areab=] [areac=]
 //! [m=]`.
 //! The substrate junction sits between the substrate (ground when not
@@ -11,12 +11,17 @@
 //! on the bias (RBM, IRB), so it is part of the device: with RB > 0 the
 //! device has a fourth terminal, the external base, and its base terminal is
 //! the internal base node.
+//!
+//! With PTF the forward transport current lags the base-emitter voltage by
+//! `PTF (in radians) * TF` (see [`Bjt::excess_delay`]): in transients it
+//! passes through Weil's second-order filter, in the small-signal analyses
+//! its transconductance is multiplied by `exp(-jw delay)`.
 
 use super::dual::Dual;
 use super::temp;
 use super::{
-    depletion_charge, pnjlim, read_params, scatter, vcrit, Eval, ModelCard, ModelType, NoiseSource,
-    BOLTZ, GMIN, MAX_TERMINALS, TEMPERATURE_AND_NOISE,
+    depletion_charge, pnjlim, read_params, scatter, vcrit, DelayedGm, Eval, ModelCard, ModelType,
+    NoiseSource, BOLTZ, GMIN, MAX_TERMINALS, TEMPERATURE_AND_NOISE,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -64,6 +69,8 @@ pub struct BjtModel {
     pub xtf: f64,
     pub vtf: f64,
     pub itf: f64,
+    /// Excess phase at `f = 1 / (2 pi TF)`, in degrees.
+    pub ptf: f64,
     /// Substrate junction: saturation current ISS, emission coefficient
     /// NS, capacitance CJS, potential VJS, grading MJS and geometry SUBS
     /// (+1 vertical, -1 lateral).
@@ -156,14 +163,6 @@ impl BjtModel {
             TEMPERATURE_AND_NOISE,
             warnings,
         );
-        for (k, what) in [("ptf", "excess phase PTF")] {
-            if p[k] != 0.0 {
-                warnings.push(format!(
-                    "model '{}': {} is not modelled yet and was ignored",
-                    card.name, what
-                ));
-            }
-        }
         // SPICE2 aliases.
         let pick = |a: &str, b: &str| if p[b].is_finite() { p[b] } else { p[a] };
         let zero_is_inf = |v: f64| if v == 0.0 { inf } else { v };
@@ -207,6 +206,7 @@ impl BjtModel {
             xtf: p["xtf"],
             vtf: p["vtf"],
             itf: p["itf"],
+            ptf: p["ptf"],
             eg: p["eg"],
             xti: p["xti"],
             xtb: p["xtb"],
@@ -267,6 +267,18 @@ const B: usize = 1;
 const E: usize = 2;
 const BX: usize = 3;
 const SUB: usize = 4;
+/// Extra unknown of [`Bjt::delayed_conductances`].
+pub const VBE_DELAYED: usize = 5;
+
+/// One transient step as the excess-phase filter sees it.
+#[derive(Debug, Clone, Copy)]
+pub struct ExcessStep {
+    /// Step length, and its ratio to the last accepted step.
+    pub h: f64,
+    pub ratio: f64,
+    /// The delayed current at the last two accepted points, newest first.
+    pub past: [f64; 2],
+}
 
 impl Bjt {
     /// A BJT at 27 C with its card measured at 27 C (unless TNOM says
@@ -392,6 +404,96 @@ impl Bjt {
         let qbc =
             m.tr * cbc + depletion_charge(vbc, xcjc * m.cjc * self.bc_area(), m.vjc, m.mjc, m.fc);
         [ic, ib, qbe, qbc, qb]
+    }
+
+    /// Delay of the forward transport current, PTF (in radians) times TF;
+    /// zero without excess phase.
+    pub fn excess_delay(&self) -> f64 {
+        self.model.ptf.to_radians() * self.model.tf
+    }
+
+    /// Forward transport current `Icf / qb` of one device (NPN sense), the
+    /// part of the collector current that excess phase delays, as a
+    /// function of `(vbe, vbc)`. `vbe_d` is the base-emitter voltage that
+    /// drives `Icf`; its derivative is returned separately (`vbe_d` is
+    /// `vbe` itself except in `.disto`, where it lags).
+    fn forward_transport(&self, vbe: f64, vbc: f64, vbe_d: f64) -> (Dual<2>, f64) {
+        let m = &self.model;
+        let nvt = m.nf * self.vt;
+        let cbe = Dual::<1>::var(0, vbe_d);
+        let cbe = m.is * self.area * ((cbe / nvt).exp() - 1.0);
+        let [.., qb] = self.core(vbe, vbc);
+        (cbe.v / qb, cbe.d[0] / qb.v)
+    }
+
+    /// [`Bjt::forward_transport`] at terminal voltages `v`, with its full
+    /// derivatives.
+    fn forward_transport_at(&self, v: &[f64; MAX_TERMINALS]) -> Dual<2> {
+        let p = self.model.polarity;
+        let vbe = p * (v[B] - v[E]);
+        let (mut f, gbe) = self.forward_transport(vbe, p * (v[B] - v[C]), vbe);
+        f.d[0] += gbe;
+        f
+    }
+
+    /// The state of the excess-phase filter at the start of a transient:
+    /// the forward transport current at terminal voltages `v`.
+    pub fn excess_start(&self, v: &[f64; MAX_TERMINALS]) -> f64 {
+        self.forward_transport_at(v).v
+    }
+
+    /// The delayed forward transport current at the end of a step:
+    /// Weil's approximation of the excess phase, a second-order Bessel
+    /// filter integrated with backward Euler whatever the step's own
+    /// formula, as `bjtload.c` does.
+    pub fn excess_filter(&self, v: &[f64; MAX_TERMINALS], step: &ExcessStep) -> Dual<2> {
+        let r = step.h / self.excess_delay();
+        let (a1, a2) = (3.0 * r * r, 3.0 * r);
+        let denom = 1.0 + a1 + a2;
+        let [last, before] = step.past;
+        let history = (last * (1.0 + step.ratio + a2) - before * step.ratio) / denom;
+        self.forward_transport_at(v) * (a1 / denom) + history
+    }
+
+    /// Replace the forward transport current in `e` (this device evaluated
+    /// at `v`) by the delayed one.
+    pub fn delay_transport(&self, e: &mut Eval, v: &[f64; MAX_TERMINALS], step: &ExcessStep) {
+        let change = (self.excess_filter(v, step) - self.forward_transport_at(v)) * self.m;
+        let (p, pairs) = (self.model.polarity, [(B, E), (B, C)]);
+        scatter(change, C, pairs, p, &mut e.i, &mut e.g);
+        scatter(-change, E, pairs, p, &mut e.i, &mut e.g);
+    }
+
+    /// The transconductance excess phase delays in the small-signal model
+    /// at `v`: that of the whole transport current, as in `bjtacld.c`.
+    pub fn delayed_gm(&self, v: &[f64; MAX_TERMINALS]) -> Option<DelayedGm> {
+        let delay = self.excess_delay();
+        if delay == 0.0 {
+            return None;
+        }
+        let p = self.model.polarity;
+        let [ic, ..] = self.core(p * (v[B] - v[E]), p * (v[B] - v[C]));
+        Some(DelayedGm {
+            out: (C, E),
+            ctl: (B, E),
+            // The rest of the collector current does not depend on VBE.
+            gm: ic.d[0] * self.m,
+            delay,
+        })
+    }
+
+    /// Conductance matrix for `.disto` with excess phase: terminal
+    /// [`VBE_DELAYED`] holds the delayed base-emitter voltage (external
+    /// polarity), which drives the forward transport current.
+    pub fn delayed_conductances(&self, e: &mut Eval, v: &[f64; MAX_TERMINALS]) {
+        let p = self.model.polarity;
+        let (vbe, vbc) = (p * (v[B] - v[E]), p * (v[B] - v[C]));
+        let (f, gbe_d) = self.forward_transport(vbe, vbc, p * v[VBE_DELAYED]);
+        let change = (f - self.forward_transport_at(v)) * self.m;
+        for (t, s) in [(C, 1.0), (E, -1.0)] {
+            scatter(s * change, t, [(B, E), (B, C)], p, &mut e.i, &mut e.g);
+            e.g[t][VBE_DELAYED] += s * gbe_d * self.m;
+        }
     }
 
     /// Area factor of the base-collector junction: AREAB for a vertical
