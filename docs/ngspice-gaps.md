@@ -1,5 +1,52 @@
 # rspice vs ngspice 42: status and what is missing
 
+## Fixes still to do (as of 17 Dec 2026)
+
+Collected from every round below; the history after this list is kept as
+written. Ordered roughly from least to most work.
+
+**Missing features**
+1. BJT excess phase `PTF` (warning only): ngspice filters the transport
+   current through a second-order Bessel network in transients (`bjtload.c`,
+   using the last two time points) and shifts its phase in AC.
+2. `.sens` parameters of BSIM3, VBIC and VDMOS devices are not listed (the
+   rebuild-from-card machinery is generic; mostly parameter tables needed).
+   Note ngspice 42's own device sensitivities are wrong in several places,
+   so tests would compare against finite differences.
+3. MESFET `Z` (Statz) and the other row-20 devices: HFET, HiSIM, BSIM-SOI,
+   HICUM.
+4. Self-heating: VDMOS (`RTHJC`, `RTHCA`, `CTHJ`, thermal nodes `tj`, `tc`,
+   `THERMAL` flag) and VBIC (`RTH`, `CTH`, `vbic_4T_et_cf_fj`); both now run
+   isothermally with a warning.
+5. BSIM3 `NQSMOD=1` and `ACM>0`.
+6. BSIM4 (row 16, ~23000 lines in ngspice).
+7. `.step`-like parameter sweeps (row 26), `.sp` and `.pss` (row 27);
+   `.control` scripting, XSPICE, CIDER (row 28, out of scope for now).
+
+**Known differences from ngspice still open** (details under "Known model
+gaps" at the end)
+- Two MOSFETs sharing a drain node whose only capacitance is their Meyer
+  gate-drain capacitance can converge to a different transient (one device
+  on such a node matches since 15 Dec).
+- MOSFET levels 1/3 Meyer capacitances under `method=gear` or coarse
+  trapezoidal steps: up to ~1% at fast edges.
+- Diodes with transit time: reverse-recovery ringing into an inductor
+  differs by ~1% (trapezoidal ringing phase).
+- Transients with BJTs or diodes: up to 0.3% at default RELTOL (ngspice keeps
+  the charges of its second-to-last Newton iterate).
+- `T` lines into ringing nonlinear loads: breakpoints can differ (<0.5%).
+- LTRA `trytocompact`: rspice's own test for droppable points (ngspice's
+  lets errors grow without limit); error on lossy RLC lines still grows
+  slowly with run length (1% of the swing after 1.5 us at default
+  COMPACTREL). COMPACTABS is in V and A, not ngspice's V*s.
+
+**Intentional differences** (rspice is right where ngspice 42 has a bug, or
+does more): `.sens` of diode RS, MOSFET IS and levels 2/3/6/9; AC `.sens`;
+VBIC Qbcx stamp (QCO with GAMM); `.disto` 2f1-f2 of MOS levels 1-3; `.disto`
+includes devices ngspice treats as linear (BSIM3, VBIC, MOS6); LTRA RLC
+convolution (two errors fixed); diode RS noise (ngspice scales by AREA
+twice); `.sens` with `U` lines.
+
 ## Small gaps closed (17 Dec 2026)
 
 - Two errors in the lossy line's RLC convolution, inherited from ngspice's
@@ -64,7 +111,7 @@ passes the full suite, clippy and fmt):
   dependent transients with QCO and GAMM); `.disto` 2f1-f2 of MOS levels
   1-3 takes the first-order kernel instead of the 2f1 one.
 
-**Still to do.**
+**Still to do** (as of 15 Dec; the current list is at the top).
 1. BSIM4 (row 16): ~23000 lines in ngspice; a port is its own project.
 2. BJT excess phase PTF (warning only; ngspice filters the transport
    current through a second-order Bessel network in transients and shifts
@@ -120,6 +167,18 @@ directive in ngspice).
 
 **Next, in order** (as planned then; all but BSIM4 done in the third
 round above).
+1. Lossy line `O` (LTRA, `ngspice/src/spicelib/devices/ltra`, ~3000 lines):
+   needs a global time-point list and per-line convolution history in
+   `src/analysis/tran.rs`; reuse the breakpoint plumbing added for `T`
+   (`src/analysis/tline.rs`). *Done 15 Dec.*
+2. Semiconductor parameters in `.sens` (`q1:bf`, `d1:is`, ...): keep each
+   device's `ModelCard` and instance values so a perturbed copy can be
+   rebuilt and loaded at the operating point. *Done 15 Dec (not BSIM3,
+   VBIC, VDMOS).*
+3. BSIM4, VDMOS, VBIC; MOSFET levels 6 and 9 (rows 15-18). *Done 15 Dec
+   except BSIM4.*
+4. BJT substrate node and the substrate junction's GMIN (collector to
+   ground in ngspice; negligible at the default GMIN). *Done 15 Dec.*
 
 **Known differences from ngspice** (all documented under "Known model gaps"
 at the end): MOSFET Meyer caps under Gear or coarse trapezoidal steps (up to
@@ -128,6 +187,57 @@ nonlinear loads can set breakpoints differently (slope-sign noise, <0.5%);
 DC operating points agree to ngspice's Newton tolerance (~1e-4 V on diodes);
 AC `.sens` (ngspice 42's values are wrong); `.pz` finds the same roots by a
 different method.
+
+## Handoff (14 Dec 2026, first round)
+
+*Kept as history; the zip, bundle and `feature/meas` branch it mentions
+are gone (`.meas` was redone in the second round).*
+
+**Restore and build.** Unzip `rspice-final.zip`; `rspice/` is the full git repo
+(or `git clone rspice-ngspice.bundle rspice`). Needs Rust stable and
+`ngspice` 42 on PATH for the comparison tests.
+
+```
+cd rspice
+cargo build --release
+RSPICE_REQUIRE_NGSPICE=1 cargo test --release --workspace   # full check vs ngspice
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
+```
+
+Every `examples/*.cir` is compared with `ngspice -b` by `tests/ngspice.rs`
+(also with `method=gear`, `xmu=0.3` and Gear up to order 6) and
+`tests/ngspice_analyses.rs` (noise, tf, four).
+
+**Branches.**
+- `main`: last fully passing state. Done: rows 1-7, 9-15 (level 3), 19 (`T`)
+  below. Merges since the import work: op-convergence, temperature, jfet,
+  mos3, tline.
+- `feature/meas` (not merged): `.meas`/`.measure` for tran, dc and ac in
+  `src/analysis/meas.rs` (port of ngspice `com_measure2.c`), results as
+  `meas-tran`/`meas-dc`/`meas-ac` tables; `.dc` sweep values now accumulate
+  like ngspice's `dctrcurv.c`; new decks `examples/meas_*.cir` and test
+  `meas_examples_match_ngspice`. Those decks match ngspice. **Next steps:**
+  run the full suite and clippy on the branch (the `.dc` sweep change touches
+  every DC deck), fix anything, update the README feature table, merge with
+  `--no-ff`.
+
+**Next, in order.**
+1. Finish and merge `feature/meas` (above).
+2. Lossy line `O` (LTRA, `ngspice/src/spicelib/devices/ltra`, ~3000 lines):
+   needs a global time-point list and per-line convolution history in
+   `src/analysis/tran.rs`; reuse the breakpoint plumbing added for `T`
+   (`src/analysis/tline.rs`).
+3. `.sens` (`cktsens.c`), `.pz` (`cktpzstr.c`).
+4. MOSFET level 2, then BSIM4, VDMOS, VBIC (rows 15-18).
+5. Smaller items: `.nodeset`, `OFF`, several `.temp` values, `temper` in B
+   sources, `.dc` over parameters.
+
+**Known differences from ngspice** (all documented under "Known model gaps"
+at the end): MOSFET Meyer caps under Gear or coarse trapezoidal steps (up to
+~1% at fast edges; tests use a small TMAX); `T` lines driving ringing
+nonlinear loads can set breakpoints differently (slope-sign noise, <0.5%);
+DC operating points agree to ngspice's Newton tolerance (~1e-4 V on diodes).
 
 ## Gap list
 
@@ -197,3 +307,10 @@ results; **port** = translate ngspice's C (BSD-3, attribution kept in the file).
 - Two MOSFETs sharing a drain node whose only capacitance is their Meyer gate-drain capacitance can still converge to a different transient than ngspice (one device on such a node now matches).
 - VDMOS, VBIC: no self-heating. ngspice's own VBIC transients with QCO and GAMM depend on the time step (its Qbcx stamp bug); rspice's do not.
 - Plain diodes with transit time: reverse-recovery ringing into an inductor differs from ngspice by about 1% (trapezoidal ringing phase).
+
+**Fixed since first listed** (kept as history):
+- BJT: ngspice 42 also puts GMIN across the substrate junction (internal collector to ground for a 3-terminal BJT); rspice had no substrate node, so a large `.options gmin` changed the collector current slightly differently (0.5 uA at GMIN = 1e-7 and 5 V). *Fixed 15 Dec: substrate node and junction with GMIN.*
+- `.sens`: only element values; ngspice also lists every semiconductor parameter. *Fixed 15 Dec for D, Q, J, M levels 1-3, 6, 9.*
+- A MOSFET whose drain node has no capacitance other than its own Meyer gate-drain capacitance (a resistor-loaded switch with no load capacitor) could differ from ngspice by several percent at the switching edges (levels 1 and 2 alike). *Fixed 15 Dec (100-iteration floor, Meyer charge prediction, ngspice 42's `DEVqmeyer`); two such devices on one node still differ, see above.*
+- BJT: `M=` was not supported. *Fixed 17 Dec.*
+- Uniform RC line `U` was missing (row 20). *Fixed 17 Dec.*
