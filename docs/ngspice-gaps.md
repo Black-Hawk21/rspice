@@ -1,6 +1,6 @@
-https://github.com/Black-Hawk21/rspice# rspice vs ngspice 42: status and what is missing
+# rspice vs ngspice 42: status and what is missing
 
-## Fixes still to do (as of 17 Dec 2026)
+## Fixes still to do (as of 18 Dec 2026)
 
 Collected from every round below; the history after this list is kept as
 written. Ordered roughly from least to most work.
@@ -18,11 +18,6 @@ written. Ordered roughly from least to most work.
 
 **Known differences from ngspice still open** (details under "Known model
 gaps" at the end)
-- MOSFET levels 1/3 Meyer capacitances under `method=gear` or coarse
-  trapezoidal steps: up to ~1% at fast edges. (Since 18 Dec seen only with
-  `maxord` above 2: rspice then raises the order, ngspice 42's `dctran.c`
-  never goes above 2. With drains that have only Meyer capacitances this can
-  be far more than 1%.)
 - Diodes with transit time: reverse-recovery ringing into an inductor
   differs by ~1% (trapezoidal ringing phase).
 - Transients with BJTs or diodes: up to 0.3% at default RELTOL (ngspice keeps
@@ -39,6 +34,37 @@ VBIC Qbcx stamp (QCO with GAMM); `.disto` 2f1-f2 of MOS levels 1-3; `.disto`
 includes devices ngspice treats as linear (BSIM3, VBIC, MOS6); LTRA RLC
 convolution (two errors fixed); diode RS noise (ngspice scales by AREA
 twice); `.sens` with `U` lines.
+
+## MOSFET circuits under Gear and at coarse steps (18 Dec 2026, second round)
+
+The difference was larger than the 1% listed before: on random switching
+circuits with MOSFET levels 1, 2, 3, 6 and 9 and TMAX far above the edges, up
+to 23% of the swing in places, with the trapezoidal rule as well as with Gear,
+because small offsets moved the time points. Now rspice takes ngspice 42's
+time points exactly on all 120 circuits tried, at three values of TMAX up to
+TSTOP and with both methods, and the waveforms agree within 0.1%. Causes:
+
+- In circuits with devices, the charge of every capacitor and the flux of
+  every inductor is taken from the last iterate that was evaluated
+  (`CKTrhsOld` in `capload.c`, `indload.c`), not from the solution, and the
+  same at the operating point. (rspice did this for the MOSFETs only.) This
+  holds for every nonlinear circuit.
+- Pulse voltage sources ask for their next breakpoint when a point is
+  accepted (`vsrcacct.c`), instead of all being known from the start. Where
+  round-off puts a period's start just before the period, ngspice learns of
+  the end of the edge one point late and takes a larger first step. This also
+  gives the `rc_step` example ngspice's 822 points (829 before).
+- After a rejected step the gate voltage limiting (`DEVfetlim`) uses the
+  turn-on voltage of the rejected evaluation; for a reversed level 1 device it
+  is taken at the bulk-drain voltage.
+- `method=gear` with `maxord` above 2: ngspice 42 never goes above order 2
+  (`dctran.c`). rspice stays at 2 in circuits with Meyer capacitances, where
+  the higher orders brought no gain (rms error 0.72% of the swing at
+  `maxord=4`, 0.73% at 2, against a fine-step reference, with as many time
+  points). Other circuits still use orders up to `maxord`.
+
+Transients with diodes and BJTs still take their junction charges from the
+solution, see the list above.
 
 ## MOSFETs sharing a drain without other capacitance (18 Dec 2026)
 
@@ -353,7 +379,6 @@ results; **port** = translate ngspice's C (BSD-3, attribution kept in the file).
 
 - BSIM3: `NQSMOD=1`, `ACM>0`.
 - `T` lines into ringing nonlinear loads: the slope-change breakpoint test fires on 1e-10 V noise, so breakpoints can differ from ngspice (seen <0.5%).
-- MOSFET levels 1/3 with Meyer capacitances under `method=gear` (and trapezoidal at coarse steps): through fast edges at the maximum step, ngspice's truncation-error test shortens a step that ours accepts, giving up to about 1% difference; with a maximum step a few times smaller both agree.
 - Noise of the new elements (controlled sources are noiseless in ngspice too; switches have thermal noise of their resistance).
 - Transients with BJTs or diodes differ from ngspice by up to 0.3% at the default RELTOL: ngspice keeps the charges of its second-to-last Newton iterate, rspice those of the converged solution (it is within 1e-6 of the RELTOL=1e-6 result). With tight tolerances both agree to about 1e-6.
 - `.sens`: AC values differ from ngspice 42's, which are wrong.
@@ -366,5 +391,6 @@ results; **port** = translate ngspice's C (BSD-3, attribution kept in the file).
 - BJT: excess phase PTF was ignored with a warning. *Fixed 17 Dec.*
 - A MOSFET whose drain node has no capacitance other than its own Meyer gate-drain capacitance (a resistor-loaded switch with no load capacitor) could differ from ngspice by several percent at the switching edges (levels 1 and 2 alike). *Fixed 15 Dec (100-iteration floor, Meyer charge prediction, ngspice 42's `DEVqmeyer`); two such devices on one node still differed then.*
 - Two MOSFETs sharing a drain node whose only capacitance is their Meyer gate-drain capacitance could converge to a different transient than ngspice. *Fixed 18 Dec, see the section at the top.*
+- MOSFET levels 1/3 with Meyer capacitances differed from ngspice under `method=gear` and at coarse steps. *Fixed 18 Dec, see the section at the top.*
 - BJT: `M=` was not supported. *Fixed 17 Dec.*
 - Uniform RC line `U` was missing (row 20). *Fixed 17 Dec.*

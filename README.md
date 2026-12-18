@@ -191,7 +191,9 @@ variable-step coefficients computed as ngspice's `NIcomCof` does, and the
 Gear truncation-error constants. With the default `maxord=2` it is exactly
 ngspice's Gear: every example deck takes the same time steps and gives the
 same waveforms. ngspice never goes above second order even with a larger
-`maxord`; rspice goes up to `maxord` (at most 6):
+`maxord`; rspice goes up to `maxord` (at most 6), except in circuits with
+MOSFET levels 1, 2, 3, 6, 9 or VDMOS, whose Meyer capacitances jump, so that
+higher orders gain nothing there:
 
 - after an accepted step at order 2 or more, the order goes up by one when
   the error estimate at the next order allows a step 5% longer, and down by
@@ -206,8 +208,8 @@ same waveforms. ngspice never goes above second order even with a larger
 
 On smooth waveforms high orders take far fewer steps for the same accuracy
 (an RC response at `reltol=1e-6`: 326 steps at order 2, 125 at order 4),
-on oscillators they behave exactly like Gear-2, and with transistors and
-diodes they are as accurate as Gear-2.
+on oscillators they behave exactly like Gear-2, and with bipolar transistors,
+BSIM3 and diodes they are as accurate as Gear-2.
 
 - `rspice deck.cir --stats` prints the accepted and redone steps and the
   highest order used; from Rust, `analysis::tran::transient_with_stats`
@@ -283,8 +285,9 @@ cargo test --workspace
   `noise_bsim3_*`), agree with ngspice 42 within 0.1%. Every `.tran` deck must also take within 5% as
   many time steps as ngspice: linear decks and the diode rectifier match it
   step for step (the `tran_*_coarse` decks set TMAX = TSTOP so the error
-  control alone sets the step), and a separate test checks coarse BJT and
-  CMOS switching decks within 10% (device charges are integrated slightly
+  control alone sets the step), MOSFET circuits with Meyer capacitances take
+  ngspice's time points at any TMAX, and a separate test checks a coarse BJT
+  switching deck within 10% (its charges are integrated slightly
   differently). The `.tran` decks are run again with `method=gear` and with
   `xmu=0.3`, matching ngspice's waveforms and step counts the same way, and
   with `method=gear maxord=6` against ngspice's Gear waveforms.

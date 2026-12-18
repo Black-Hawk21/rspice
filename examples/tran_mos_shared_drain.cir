@@ -1,0 +1,10 @@
+Two MOSFETs on one drain node with no capacitance but their Meyer capacitances
+VDD vdd 0 3.3
+VIN in 0 PULSE(0 3.3 1n 0.5n 0.5n 5n 12n)
+VB in2 0 PULSE(0 1.8 1.3n 0.5n 0.5n 4n 12n)
+RD vdd out 20k
+M1 out in 0 0 n W=5u L=2u
+M2 out in2 0 0 n W=10u L=2u
+.model n nmos(vto=0.7 kp=50u gamma=0.5 nsub=2e16 tox=20n)
+.tran 0.02n 12n 0 0.02n
+.end

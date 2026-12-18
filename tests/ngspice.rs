@@ -736,3 +736,82 @@ fn shared_meyer_drains_match_ngspice() {
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
+
+/// MOSFETs with Meyer and junction capacitances where the truncation error
+/// sets the step (TMAX at or far above the edges, also TMAX = TSTOP), over two
+/// periods: rspice must take ngspice's time points exactly. The second edge
+/// also checks the breakpoints of a periodic pulse, and `maxord=4` that the
+/// order stays at ngspice's 2.
+#[test]
+fn coarse_meyer_steps_match_ngspice() {
+    if !ngspice_available() {
+        if std::env::var("RSPICE_REQUIRE_NGSPICE").as_deref() == Ok("1") {
+            panic!("ngspice not found but RSPICE_REQUIRE_NGSPICE=1");
+        }
+        eprintln!("ngspice not installed; skipping comparison");
+        return;
+    }
+    const D: &str = "AD=20p AS=20p PD=14u PS=14u";
+    let circuits = [
+        (
+            "switch",
+            format!("RD vdd out 10k\nRG in g 5k\nM1 out g 0 0 n W=10u L=2u {D}\nCL out 0 20f\n"),
+        ),
+        (
+            "buffer",
+            format!(
+                "M1 a in 0 0 n W=5u L=2u {D}\nM2 a in vdd vdd p W=10u L=2u {D}\nCA a 0 10f\n\
+                 M3 out a 0 0 n W=5u L=2u {D}\nM4 out a vdd vdd p W=10u L=2u {D}\nCL out 0 50f\n"
+            ),
+        ),
+        (
+            "cascode",
+            format!(
+                "RD vdd out 5k\nVC c 0 3\nM1 out c x 0 n W=10u L=2u {D}\n\
+                 M2 x in 0 0 n W=10u L=2u {D}\nCL out 0 20f\n"
+            ),
+        ),
+    ];
+    let model =
+        "vto=0.7 kp=50u gamma=0.5 nsub=2e16 tox=20n cgso=2e-10 cgdo=2e-10 cj=2e-4 cjsw=1e-9";
+    let mut failures = Vec::new();
+    for level in [1, 2, 3, 6, 9] {
+        for (name, circuit) in &circuits {
+            for options in ["", "method=gear", "method=gear maxord=4"] {
+                for tmax in ["0.5n", "24n"] {
+                    let what = format!("{name} level {level} {options} tmax={tmax}");
+                    let deck = format!(
+                        "{what}\n\
+                         .model n nmos(level={level} {model})\n\
+                         .model p pmos(level={level} {})\n\
+                         VDD vdd 0 5\n\
+                         VIN in 0 PULSE(0 5 1n 0.3n 0.3n 5n 12n)\n\
+                         {circuit}.options reltol=1e-3 {options}\n\
+                         .tran 0.1n 24n 0 {tmax}\n.end\n",
+                        model.replace("vto=", "vto=-")
+                    );
+                    let ours = run(&rspice::netlist::parse(&deck).unwrap())
+                        .unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let work = std::env::temp_dir()
+                        .join(format!("rspice-ngspice-{}-coarse-mos", std::process::id()));
+                    std::fs::create_dir_all(&work).unwrap();
+                    let (time, theirs) = run_ngspice(&deck, &["v(out)".to_string()], &work);
+                    let _ = std::fs::remove_dir_all(&work);
+                    let worst = time
+                        .iter()
+                        .zip(&theirs[0])
+                        .map(|(&t, v)| (ours.at("v(out)", t).unwrap() - v).abs())
+                        .fold(0.0, f64::max);
+                    if ours.time.len() != time.len() || worst > 0.01 {
+                        failures.push(format!(
+                            "{what}: {} points, ngspice {}, up to {worst:.2e} V off",
+                            ours.time.len(),
+                            time.len()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}

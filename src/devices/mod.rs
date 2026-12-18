@@ -358,17 +358,19 @@ impl Device {
     /// Limit a Newton step on the junction voltages (SPICE `pnjlim` /
     /// `fetlim`) so the exponentials cannot overflow. `old` is the previous
     /// iterate, `None` on the first iteration, which instead starts the
-    /// junctions near conduction. Returns the voltages to linearise at and
-    /// whether they were changed.
+    /// junctions near conduction. `evaluated` are the voltages of the last
+    /// [`eval`](Device::eval): `old`, except after a rejected time step.
+    /// Returns the voltages to linearise at and whether they were changed.
     pub fn limit(
         &self,
         new: [f64; MAX_TERMINALS],
         old: Option<[f64; MAX_TERMINALS]>,
+        evaluated: Option<[f64; MAX_TERMINALS]>,
     ) -> ([f64; MAX_TERMINALS], bool) {
         match &self.kind {
             DeviceKind::Diode(d) => d.limit(new, old),
             DeviceKind::Bjt(b) => b.limit(new, old),
-            DeviceKind::Mosfet(m) => m.limit(new, old),
+            DeviceKind::Mosfet(m) => m.limit(new, old, evaluated.or(old)),
             DeviceKind::Bsim3(m) => m.limit(new, old),
             DeviceKind::Jfet(j) => j.limit(new, old),
             DeviceKind::Vdmos(m) => m.limit(new, old),

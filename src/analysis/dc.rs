@@ -82,6 +82,7 @@ pub fn dc_sweep(c: &Circuit) -> Result<Waveforms, SimError> {
         None => vec![None],
     };
     let inner_values = spec.inner.values();
+    let mut loads = newton::Loads::default();
     for ov in outer_values {
         if let (Some(v), Some((idx, _))) = (ov, outer) {
             set_value(&mut sub, idx, v)?;
@@ -100,8 +101,8 @@ pub fn dc_sweep(c: &Circuit) -> Result<Waveforms, SimError> {
                 } else {
                     crate::devices::switch::FirstMode::Init
                 };
-                let x = match newton::solve_dc_last(&sub, &m, &b, start, &mut sw) {
-                    Ok((x, _)) => Ok(x),
+                let x = match newton::solve_dc_last(&sub, &m, &b, start, &mut sw, &mut loads) {
+                    Ok(x) => Ok(x),
                     // ngspice's last resort, as for an operating point.
                     Err((e, last)) => {
                         sw.commit();

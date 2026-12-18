@@ -45,8 +45,7 @@ struct OpPoint {
     x: Vec<f64>,
     /// The switch states it settled in.
     sw: SwitchStates,
-    /// The voltages the devices were last evaluated at (`None` for a linear
-    /// circuit).
+    /// Where the circuit was last evaluated (`None` for a linear circuit).
     loads: Option<Loads>,
 }
 
@@ -62,8 +61,10 @@ fn full_operating_point(
     let b = layout.rhs(c, t, ts, None, &[]);
     let mut sw = SwitchStates::new(c);
     if c.is_nonlinear() {
-        let (x, loads) = match newton::solve_dc_last(c, &m, &b, vec![0.0; layout.size], &mut sw) {
-            Ok(found) => found,
+        let mut loads = Loads::default();
+        let start = vec![0.0; layout.size];
+        let x = match newton::solve_dc_last(c, &m, &b, start, &mut sw, &mut loads) {
+            Ok(x) => x,
             Err((e, last)) if pins.is_empty() => {
                 sw.commit();
                 let (x, sw, loads) = transient_op(c, &layout, t, last, sw)
@@ -131,8 +132,10 @@ pub(super) fn transient_op(
         source_time: Some(t),
         uic: false,
     };
-    march(c, layout, &run, (x, None), &hist, sw, None)
-        .map(|(x, sw, _, dev)| (x, sw, dev.iter().map(|h| h.v).collect()))
+    march(c, layout, &run, (x, None), &hist, sw, None).map(|(x, sw, _, dev)| {
+        let devices = dev.iter().map(|h| h.v).collect();
+        (x.clone(), sw, Loads { devices, x })
+    })
 }
 
 /// Capacitor voltages and inductor currents read from a solution.
@@ -340,8 +343,11 @@ impl StateMap {
         out
     }
 
-    /// States at the end of a step with solution `x`, history terms `ih`
-    /// (indexed like the states) and device state `dev`.
+    /// States at the end of a step, history terms `ih` (indexed like the
+    /// states) and device state `dev`. `x` is the solution, or in a circuit
+    /// with devices the last iterate that was evaluated: ngspice's
+    /// capacitors and inductors take charge and flux from there
+    /// (`capload.c`, `indload.c`).
     fn after_step(
         &self,
         c: &Circuit,
@@ -562,6 +568,11 @@ pub fn transient_with_stats(c: &Circuit) -> Result<(Waveforms, TranStats), SimEr
         c.elements
             .iter()
             .flat_map(|e| match &e.kind {
+                // Set as the simulation goes on, see `PulseBreaks`.
+                ElementKind::VoltageSource {
+                    wave: Waveform::Pulse { .. },
+                    ..
+                } => Vec::new(),
                 ElementKind::VoltageSource { wave, .. }
                 | ElementKind::CurrentSource { wave, .. } => wave.breakpoints(ts),
                 _ => Vec::new(),
@@ -612,7 +623,9 @@ pub fn transient_with_stats(c: &Circuit) -> Result<(Waveforms, TranStats), SimEr
         // Drop the extra .ic pin unknowns; the rest share the same layout.
         let x: Vec<f64> = op.x[..layout.size].to_vec();
         debug_assert_eq!(op.layout.size, layout.size + c.initial_conditions.len());
-        hist = element_history(c, &layout, &x);
+        // Like the devices, capacitors and inductors start from the last
+        // iterate that was evaluated.
+        hist = element_history(c, &layout, loads.as_ref().map_or(&x, |l| &l.x));
         x
     };
 
@@ -636,6 +649,44 @@ pub fn transient_with_stats(c: &Circuit) -> Result<(Waveforms, TranStats), SimEr
     Ok((w, stats))
 }
 
+/// The breakpoints of a pulse voltage source, set as ngspice does
+/// (`vsrcacct.c`): whenever a point is accepted at or after the last corner
+/// asked for, the source asks for its next one. That matters for the step
+/// after a corner, which is limited to a tenth of the gap to the next
+/// breakpoint: where round-off puts the corner's time just before the start
+/// of a period, the source asks for the present time, which is ignored, and
+/// the end of the edge is only known one point later.
+struct PulseBreaks<'a> {
+    wave: &'a Waveform,
+    /// Ask for the next corner from this time on.
+    from: f64,
+}
+
+impl<'a> PulseBreaks<'a> {
+    fn all(c: &'a Circuit) -> Vec<PulseBreaks<'a>> {
+        c.elements
+            .iter()
+            .filter_map(|e| match &e.kind {
+                ElementKind::VoltageSource {
+                    wave: wave @ Waveform::Pulse { .. },
+                    ..
+                } => Some(PulseBreaks { wave, from: -1.0 }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Point `t` was accepted.
+    fn accept(&mut self, t: f64, ts: TimeScale, min_break: f64, bps: &mut Vec<f64>) {
+        if t >= self.from {
+            if let Some(wait) = self.wave.pulse_wait(t, ts) {
+                tline::set_break(bps, t + wait, t, min_break, ts.tstop);
+                self.from = t + wait - min_break;
+            }
+        }
+    }
+}
+
 /// Time-stepping parameters for [`march`].
 struct March {
     tstep: f64,
@@ -653,8 +704,8 @@ struct March {
     source_time: Option<f64>,
 }
 
-/// Integrate from t = 0 (solution `x` with the voltages the devices were last
-/// evaluated at, if known, capacitor/inductor states `hist`,
+/// Integrate from t = 0 (solution `x` and where the circuit was last
+/// evaluated for it, if known, capacitor/inductor states `hist`,
 /// switch states `sw`) to `run.tstop`, recording accepted points into
 /// `out`. Returns the final solution, switch states, step statistics and
 /// device states.
@@ -662,7 +713,7 @@ fn march(
     c: &Circuit,
     layout: &Layout,
     run: &March,
-    (mut x, loads): (Vec<f64>, Option<Loads>),
+    (mut x, start): (Vec<f64>, Option<Loads>),
     hist: &[History],
     mut sw: SwitchStates,
     mut out: Option<&mut Output>,
@@ -677,18 +728,33 @@ fn march(
     let min_break = 10.0 * delmin;
     // Transmission lines add breakpoints as their waves bend.
     let mut bps = run.bps.clone();
+    let mut pulses = match run.source_time {
+        Some(_) => Vec::new(),
+        None => PulseBreaks::all(c),
+    };
+    for p in &mut pulses {
+        p.accept(0.0, ts, min_break, &mut bps);
+    }
     let mut lines = tline::start(c, layout, &x, run.uic);
     // Lossy lines keep every accepted point for their convolutions.
     let mut ltra = super::ltra::Lines::start(c, layout, &x, run.uic);
     let ltra_control = ltra.lte_control(c);
     let (formula, max_order) = match c.method {
         Method::Trapezoidal => (Formula::Trapezoidal, opt.maxord.clamp(1, 2)),
+        // Meyer capacitances jump, so orders above ngspice's second gain
+        // nothing (same steps and errors on random switching circuits) and
+        // only lead to other time points than ngspice's.
+        Method::Gear if c.devices.iter().any(newton::has_meyer) => {
+            (Formula::Gear, opt.maxord.clamp(1, 2))
+        }
         Method::Gear => (Formula::Gear, opt.maxord.clamp(1, MAX_ORDER)),
         Method::BackwardEuler => (Formula::Gear, 1),
     };
     let nonlinear = c.is_nonlinear();
     let mut dev_hist: Vec<ChargeHistory> =
-        newton::charge_history(c, &x, loads.as_ref(), Integration::Dc);
+        newton::charge_history(c, &x, start.as_ref(), Integration::Dc);
+    // Where the circuit was last evaluated, in an accepted step or not.
+    let mut loads = start.unwrap_or_default();
     // Solution at the accepted point before `x` (a copy at the start).
     let mut x_prev = x.clone();
     let mut matrices: HashMap<u64, Matrix> = HashMap::new();
@@ -773,8 +839,6 @@ fn march(
         };
         let b = layout.rhs(c, t_src, ts, Some(step), &terms);
 
-        // Voltages the devices were last evaluated at.
-        let mut loads = Vec::new();
         let x_new = if nonlinear {
             if matrices.len() > 32 {
                 matrices.clear();
@@ -808,11 +872,8 @@ fn march(
                 .map(|(&a, &b)| (1.0 + ratio) * a - ratio * b)
                 .collect();
             sw.first = FirstMode::Pred;
-            match newton::newton(c, m, &b, guess, integ, 0.0, opt.itl4, &mut sw) {
-                Ok((xn, l)) => {
-                    loads = l;
-                    xn
-                }
+            match newton::newton(c, m, &b, guess, integ, 0.0, opt.itl4, &mut sw, &mut loads) {
+                Ok(xn) => xn,
                 // Also when the matrix became singular: with the devices at
                 // some stray iterate that says nothing about the circuit,
                 // and ngspice retries with a shorter step too.
@@ -857,7 +918,10 @@ fn march(
         } else {
             Vec::new()
         };
-        let new_states = map.after_step(c, layout, &x_new, step, &ih, &new_dev);
+        let new_states = {
+            let x = if nonlinear { &loads.x } else { &x_new };
+            map.after_step(c, layout, x, step, &ih, &new_dev)
+        };
         let lte_new = map.lte_states(c, &new_states, &new_dev, Some((step, &lte_ih)));
 
         // Truncation error check (skipped for the very first step, whose
@@ -969,6 +1033,9 @@ fn march(
         }
         for time in ltra.accept(c, layout, &x_new, t_new) {
             tline::set_break(&mut bps, time, t_new, min_break, run.tstop);
+        }
+        for p in &mut pulses {
+            p.accept(t_new, ts, min_break, &mut bps);
         }
         deltas.copy_within(0..MAX_ORDER, 1);
         x_prev = std::mem::replace(&mut x, x_new);

@@ -173,9 +173,10 @@ pub(super) fn accept(
 /// Insert breakpoint `time` into the sorted list `bps` as ngspice's
 /// `CKTsetBreak` does: one within `min_break` after an existing breakpoint
 /// is dropped, one within `min_break` before replaces it. `now` is the
-/// present time; breakpoints at or beyond `tstop` are not needed.
+/// present time (a breakpoint within 3 ulps of it is ignored); breakpoints at
+/// or beyond `tstop` are not needed.
 pub(super) fn set_break(bps: &mut Vec<f64>, time: f64, now: f64, min_break: f64, tstop: f64) {
-    if time <= now || time >= tstop {
+    if time <= now * (1.0 + 3.0 * f64::EPSILON) || time >= tstop {
         return;
     }
     for i in 0..bps.len() {

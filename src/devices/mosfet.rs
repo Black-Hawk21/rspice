@@ -1363,9 +1363,9 @@ impl Mosfet {
         &self,
         new: [f64; MAX_TERMINALS],
         old: Option<[f64; MAX_TERMINALS]>,
+        evaluated: Option<[f64; MAX_TERMINALS]>,
     ) -> ([f64; MAX_TERMINALS], bool) {
-        let m = &self.model;
-        let p = m.polarity;
+        let p = self.model.polarity;
         let internal =
             |v: [f64; MAX_TERMINALS]| (p * (v[G] - v[S]), p * (v[D] - v[S]), p * (v[BK] - v[S]));
         let (mut vgs, mut vds, mut vbs) = internal(new);
@@ -1380,15 +1380,15 @@ impl Mosfet {
             }
             Some(o) => {
                 let (gs_o, ds_o, bs_o) = internal(o);
-                let von = if m.level >= 2 {
+                // ngspice uses the turn-on voltage of the last evaluation.
+                let von = {
+                    let (gs, ds, bs) = internal(evaluated.unwrap_or(o));
                     let c = Dual::<3>::cst;
-                    if ds_o >= 0.0 {
-                        self.drain(c(gs_o), c(ds_o), c(bs_o)).1
+                    if ds >= 0.0 {
+                        self.drain(c(gs), c(ds), c(bs)).1
                     } else {
-                        self.drain(c(gs_o - ds_o), c(-ds_o), c(bs_o - ds_o)).1
+                        self.drain(c(gs - ds), c(-ds), c(bs - ds)).1
                     }
-                } else {
-                    self.von(Dual::<1>::cst(bs_o)).v
                 };
                 if ds_o >= 0.0 {
                     let vgd = vgs - vds;

@@ -141,6 +141,40 @@ impl Waveform {
         }
     }
 
+    /// Time from `t` to the next corner of a pulse (`None` for other
+    /// waveforms), with the arithmetic of ngspice's `vsrcacct.c`.
+    pub fn pulse_wait(&self, t: f64, ts: TimeScale) -> Option<f64> {
+        let Waveform::Pulse {
+            td,
+            tr,
+            tf,
+            pw,
+            per,
+            ..
+        } = *self
+        else {
+            return None;
+        };
+        let (tr, tf, pw, per) = pulse_params(tr, tf, pw, per, ts);
+        let mut time = t - td;
+        if time >= per && per > 0.0 {
+            time -= per * (time / per).floor();
+        }
+        Some(if time < 0.0 {
+            -time
+        } else if time < tr {
+            tr - time
+        } else if time < tr + pw {
+            tr + pw - time
+        } else if time < tr + pw + tf {
+            tr + pw + tf - time
+        } else if per > 0.0 {
+            per - time
+        } else {
+            f64::INFINITY
+        })
+    }
+
     /// Times in `(0, tstop]` where the waveform has a corner. The transient
     /// solver lands a time point exactly on each of them.
     pub fn breakpoints(&self, ts: TimeScale) -> Vec<f64> {
@@ -366,7 +400,8 @@ pub enum Method {
     /// Trapezoidal rule (`method=trap`, the default), order 1 or 2.
     Trapezoidal,
     /// Gear / backward differentiation formulas (`method=gear`), order 1 up
-    /// to `maxord` (at most 6).
+    /// to `maxord` (at most 6, and 2 with MOSFETs that have Meyer
+    /// capacitances).
     Gear,
     /// Backward Euler only (`method=euler`), i.e. Gear of order 1.
     BackwardEuler,

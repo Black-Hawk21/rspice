@@ -23,8 +23,19 @@ use crate::linalg::{Lu, Matrix};
 
 pub const DC_MAX_ITER: usize = 150;
 
-/// The voltages every device was last evaluated at (after limiting).
-pub type Loads = Vec<[f64; MAX_TERMINALS]>;
+/// Where the circuit was last evaluated, that is, what the last linear system
+/// of a Newton iteration was set up from: the iterate before the solution.
+/// [`newton`] updates it, also when it fails: like ngspice's MOSFETs, whose
+/// turn-on voltage in the limiting is that of the last evaluation, whatever
+/// became of the step.
+#[derive(Debug, Clone, Default)]
+pub struct Loads {
+    /// The terminal voltages of every device (after limiting).
+    pub devices: Vec<[f64; MAX_TERMINALS]>,
+    /// The unknowns, from which linear elements take their voltages and
+    /// currents (of the last converged iteration).
+    pub x: Vec<f64>,
+}
 
 /// Charge-storage state of one device at the last accepted time point.
 #[derive(Debug, Clone, Copy, Default)]
@@ -76,7 +87,7 @@ fn same_to_round_off(a: &[f64], b: &[f64]) -> bool {
 
 /// Whether `d` has gate capacitances of the Meyer kind, whose charge
 /// depends on the path taken and not only on the present voltages.
-fn has_meyer(d: &Device) -> bool {
+pub fn has_meyer(d: &Device) -> bool {
     matches!(d.kind, DeviceKind::Mosfet(_) | DeviceKind::Vdmos(_))
 }
 
@@ -208,7 +219,7 @@ pub fn charge_history(
         .enumerate()
         .map(|(k, d)| {
             let v = match loads {
-                Some(l) if keeps_last_load(d) => l[k],
+                Some(l) if keeps_last_load(d) => l.devices[k],
                 _ => terminal_voltages(d, x),
             };
             let e = d.eval(&v);
@@ -270,8 +281,8 @@ pub fn charge_history(
 }
 
 /// Newton-Raphson from `x`, on the linear system `a`, `b` plus the devices.
-/// `gshunt` is added from every node to ground (GMIN stepping). Also returns
-/// the voltages the devices were evaluated at in the last iteration.
+/// `gshunt` is added from every node to ground (GMIN stepping). `loads`
+/// (empty at first) is where the circuit was last evaluated.
 #[allow(clippy::too_many_arguments)]
 pub fn newton(
     c: &Circuit,
@@ -282,8 +293,9 @@ pub fn newton(
     gshunt: f64,
     max_iter: usize,
     sw: &mut SwitchStates,
-) -> Result<(Vec<f64>, Loads), NrFailure> {
-    newton_scaled(c, a, b, x, integ, gshunt, max_iter, sw, 1.0)
+    loads: &mut Loads,
+) -> Result<Vec<f64>, NrFailure> {
+    newton_scaled(c, a, b, x, integ, gshunt, max_iter, sw, loads, 1.0)
 }
 
 /// [`newton`] with the `.nodeset` values scaled by `src_fact`, as the
@@ -298,14 +310,15 @@ fn newton_scaled(
     gshunt: f64,
     max_iter: usize,
     sw: &mut SwitchStates,
+    loads: &mut Loads,
     src_fact: f64,
-) -> Result<(Vec<f64>, Loads), NrFailure> {
+) -> Result<Vec<f64>, NrFailure> {
     let mut iters = 0;
     let mut x = x;
-    let loads = newton_counted(
-        c, a, b, &mut x, integ, gshunt, max_iter, sw, &mut iters, src_fact,
+    newton_counted(
+        c, a, b, &mut x, integ, gshunt, max_iter, sw, loads, &mut iters, src_fact,
     )?;
-    Ok((x, loads))
+    Ok(x)
 }
 
 /// ngspice's `INITF` phases of an operating point (`niiter.c`): the first
@@ -321,8 +334,7 @@ enum Phase {
 }
 
 /// [`newton`] in place on `x`, adding the number of iterations taken to
-/// `iters`. On failure `x` holds the last iterate. Returns the voltages each
-/// device was evaluated at in the last iteration.
+/// `iters`. On failure `x` holds the last iterate.
 #[allow(clippy::too_many_arguments)]
 fn newton_counted(
     c: &Circuit,
@@ -333,9 +345,10 @@ fn newton_counted(
     gshunt: f64,
     max_iter: usize,
     sw: &mut SwitchStates,
+    loads: &mut Loads,
     iters: &mut usize,
     src_fact: f64,
-) -> Result<Loads, NrFailure> {
+) -> Result<(), NrFailure> {
     // ngspice 42's NIiter never gives up before 100 iterations, whatever
     // ITL1, ITL2 or ITL4 say (those still steer GMIN and source stepping).
     let max_iter = max_iter.max(100);
@@ -356,7 +369,10 @@ fn newton_counted(
     }
     let nodes = c.num_nodes() - 1;
     let mut last: Vec<Option<[f64; MAX_TERMINALS]>> = vec![None; c.devices.len()];
-    let mut loads = vec![[0.0; MAX_TERMINALS]; c.devices.len()];
+    let fresh = loads.devices.len() != c.devices.len();
+    if fresh {
+        loads.devices = vec![[0.0; MAX_TERMINALS]; c.devices.len()];
+    }
     // Starting from a real previous solution there is nothing to initialise.
     let reference = match integ {
         Integration::Tran { prev, .. } => Some(prev),
@@ -414,10 +430,11 @@ fn newton_counted(
             let (vl, limited) = if d.off && phase != Phase::Float {
                 ([0.0; MAX_TERMINALS], false)
             } else {
-                d.limit(v, last[k])
+                let evaluated = (!fresh || iter > 0).then_some(loads.devices[k]);
+                d.limit(v, last[k], evaluated)
             };
             last[k] = Some(vl);
-            loads[k] = vl;
+            loads.devices[k] = vl;
             limited_any |= limited;
             let mut e = d.eval(&vl);
             if let (
@@ -554,7 +571,8 @@ fn newton_counted(
                         ipass = false;
                         continue;
                     }
-                    return Ok(loads);
+                    loads.x = two_back.unwrap_or_default();
+                    return Ok(());
                 }
                 ipass = false;
             }
@@ -582,14 +600,12 @@ pub fn solve_dc(
     x0: Vec<f64>,
     sw: &mut SwitchStates,
 ) -> Result<Vec<f64>, NrFailure> {
-    solve_dc_last(c, a, b, x0, sw)
-        .map(|(x, _)| x)
-        .map_err(|(e, _)| e)
+    solve_dc_last(c, a, b, x0, sw, &mut Loads::default()).map_err(|(e, _)| e)
 }
 
-/// [`solve_dc`], returning also the voltages the devices were last evaluated
-/// at, from which a transient starts, or on failure the last iterate of source
-/// stepping (with `sw` in its switch states), from which ngspice starts
+/// [`solve_dc`], also leaving in `loads` where the circuit was last evaluated,
+/// from which a transient starts, and returning on failure the last iterate of
+/// source stepping (with `sw` in its switch states), from which ngspice starts
 /// its transient operating point.
 pub fn solve_dc_last(
     c: &Circuit,
@@ -597,7 +613,8 @@ pub fn solve_dc_last(
     b: &[f64],
     x0: Vec<f64>,
     sw: &mut SwitchStates,
-) -> Result<(Vec<f64>, Loads), (NrFailure, Vec<f64>)> {
+    loads: &mut Loads,
+) -> Result<Vec<f64>, (NrFailure, Vec<f64>)> {
     let first_mode = sw.first;
     let first = match newton(
         c,
@@ -608,16 +625,17 @@ pub fn solve_dc_last(
         0.0,
         c.options.itl1.unwrap_or(DC_MAX_ITER),
         sw,
+        loads,
     ) {
-        Ok(found) => return Ok(found),
+        Ok(x) => return Ok(x),
         Err(e) => e,
     };
     let start = sw.clone();
-    if let Some(found) = dynamic_gmin(c, a, b, sw, first_mode) {
-        return Ok(found);
+    if let Some(x) = dynamic_gmin(c, a, b, sw, loads, first_mode) {
+        return Ok(x);
     }
     *sw = start;
-    gillespie_src(c, a, b, sw, first_mode).map_err(|x| (first, x))
+    gillespie_src(c, a, b, sw, loads, first_mode).map_err(|x| (first, x))
 }
 
 /// `dynamic_gmin` of ngspice's `cktop.c` (Berkeley SPICE3 / ngspice, BSD
@@ -627,8 +645,9 @@ fn dynamic_gmin(
     a: &Matrix,
     b: &[f64],
     sw: &mut SwitchStates,
+    loads: &mut Loads,
     first_mode: FirstMode,
-) -> Option<(Vec<f64>, Loads)> {
+) -> Option<Vec<f64>> {
     const GMIN_FACTOR: f64 = 10.0;
     let gtarget = c.options.gmin;
     let itl2 = c.options.itl2;
@@ -651,10 +670,11 @@ fn dynamic_gmin(
             diag,
             itl2,
             sw,
+            loads,
             &mut iters,
             1.0,
         ) {
-            Ok(_) => {
+            Ok(()) => {
                 x = xt;
                 sw.first = FirstMode::Float;
                 if diag <= gtarget {
@@ -696,6 +716,7 @@ fn dynamic_gmin(
         0.0,
         c.options.itl1.unwrap_or(ITL1),
         sw,
+        loads,
     )
     .ok()
 }
@@ -706,16 +727,28 @@ fn gillespie_src(
     a: &Matrix,
     b: &[f64],
     sw: &mut SwitchStates,
+    loads: &mut Loads,
     first_mode: FirstMode,
-) -> Result<(Vec<f64>, Loads), Vec<f64>> {
+) -> Result<Vec<f64>, Vec<f64>> {
     let itl2 = c.options.itl2;
     let scaled = |f: f64| -> Vec<f64> { b.iter().map(|v| v * f).collect() };
     let mut x = vec![0.0; b.len()];
     sw.first = first_mode;
     // All sources at zero, with a GMIN ladder if that alone fails.
     let zero = scaled(0.0);
-    let mut ok = match newton_scaled(c, a, &zero, x.clone(), Integration::Dc, 0.0, itl2, sw, 0.0) {
-        Ok((xn, _)) => {
+    let mut ok = match newton_scaled(
+        c,
+        a,
+        &zero,
+        x.clone(),
+        Integration::Dc,
+        0.0,
+        itl2,
+        sw,
+        loads,
+        0.0,
+    ) {
+        Ok(xn) => {
             x = xn;
             true
         }
@@ -724,8 +757,19 @@ fn gillespie_src(
     if !ok {
         let mut diag = c.options.gmin * 1e10;
         for _ in 0..=10 {
-            match newton_scaled(c, a, &zero, x.clone(), Integration::Dc, diag, itl2, sw, 0.0) {
-                Ok((xn, _)) => {
+            match newton_scaled(
+                c,
+                a,
+                &zero,
+                x.clone(),
+                Integration::Dc,
+                diag,
+                itl2,
+                sw,
+                loads,
+                0.0,
+            ) {
+                Ok(xn) => {
                     x = xn;
                     ok = true;
                 }
@@ -742,7 +786,6 @@ fn gillespie_src(
         return Err(x);
     }
     let mut conv_fact = 0.0;
-    let mut loads = Loads::new();
     let mut raise = 0.001;
     let mut old_x = x.clone();
     let mut old_sw = sw.clone();
@@ -758,13 +801,13 @@ fn gillespie_src(
             0.0,
             itl2,
             sw,
+            loads,
             &mut iters,
             src_fact,
         );
         sw.first = FirstMode::Float;
         match res {
-            Ok(l) => {
-                loads = l;
+            Ok(()) => {
                 conv_fact = src_fact;
                 old_x.clone_from(&x);
                 old_sw = sw.clone();
@@ -796,7 +839,7 @@ fn gillespie_src(
     // As in ngspice, a failure leaves the last iterate (not the last
     // converged point) for the transient operating point.
     if conv_fact == 1.0 {
-        Ok((x, loads))
+        Ok(x)
     } else {
         Err(x)
     }
