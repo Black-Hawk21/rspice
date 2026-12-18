@@ -941,3 +941,80 @@ fn coarse_steps_of_other_devices_match_ngspice() {
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
+
+/// Transmission lines into nonlinear loads: ngspice's lines take their waves
+/// from the last evaluated iterate, and whether a wave bends there decides
+/// the breakpoints.
+#[test]
+fn lines_with_nonlinear_loads_match_ngspice() {
+    if !ngspice_available() {
+        if std::env::var("RSPICE_REQUIRE_NGSPICE").as_deref() == Ok("1") {
+            panic!("ngspice not found but RSPICE_REQUIRE_NGSPICE=1");
+        }
+        eprintln!("ngspice not installed; skipping comparison");
+        return;
+    }
+    let circuits = [
+        (
+            "clamp",
+            "T1 a 0 b 0 Z0=50 TD=10n\nD1 b vdd d\nD2 0 b d\nCB b 0 3p\n\
+             RO b out 10\nCO out 0 1p\n",
+        ),
+        (
+            "lossless O line",
+            "O1 a 0 b 0 ll\n.model ll ltra r=0 l=250n c=100p len=1\n\
+             D1 b vdd d\nD2 0 b d\nRO b out 10\nCO out 0 1p\n",
+        ),
+        (
+            "mosfet",
+            "T1 a 0 b 0 Z0=50 TD=3n\nM1 out b 0 0 m W=50u L=2u\n\
+             RL vdd out 200\nCL out 0 2p\nCB b 0 1p\n",
+        ),
+        (
+            "bjt",
+            "T1 a 0 b 0 Z0=75 TD=10n\nRB b bb 200\nQ1 out bb 0 q\n\
+             RL vdd out 500\nCL out 0 2p\nCB b 0 0.5p\n",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, circuit) in circuits {
+        for (edge, levels) in [("rising", "0.5 5"), ("falling", "5 0.5")] {
+            for options in ["", "method=gear"] {
+                for (tmax, tstop) in [("0.5n", "120n"), ("2n", "200n")] {
+                    let what = format!("{name} {edge} {options} tmax={tmax}");
+                    let deck = format!(
+                        "{what}\n\
+                         .model d d(is=1e-13 rs=5 cjo=2p tt=2n)\n\
+                         .model m nmos(level=1 vto=1 kp=5m tox=20n cgso=3e-10 cgdo=3e-10 \
+                         cbd=1p cbs=1p)\n\
+                         .model q npn(is=1e-16 bf=100 cje=1p cjc=0.5p tf=0.2n tr=3n rb=50)\n\
+                         VDD vdd 0 5\nVIN in 0 PULSE({levels} 20n 2n 2n 1u 2u)\n\
+                         RS in a 25\n{circuit}.options reltol=1e-3 {options}\n\
+                         .tran 1n {tstop} 0 {tmax}\n.end\n"
+                    );
+                    let ours = run(&rspice::netlist::parse(&deck).unwrap())
+                        .unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let work = std::env::temp_dir()
+                        .join(format!("rspice-ngspice-{}-lines", std::process::id()));
+                    std::fs::create_dir_all(&work).unwrap();
+                    let (time, theirs) = run_ngspice(&deck, &["v(out)".to_string()], &work);
+                    let _ = std::fs::remove_dir_all(&work);
+                    let worst = time
+                        .iter()
+                        .zip(&theirs[0])
+                        .map(|(&t, v)| (ours.at("v(out)", t).unwrap() - v).abs())
+                        .fold(0.0, f64::max);
+                    println!("{what}: {} points, {worst:.1e} V", time.len());
+                    if ours.time.len() != time.len() || worst > 0.005 {
+                        failures.push(format!(
+                            "{what}: {} points, ngspice {}, up to {worst:.2e} V off",
+                            ours.time.len(),
+                            time.len()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}

@@ -735,10 +735,17 @@ fn march(
     for p in &mut pulses {
         p.accept(0.0, ts, min_break, &mut bps);
     }
-    let mut lines = tline::start(c, layout, &x, run.uic);
+    // Lines take their waves from where the circuit was last evaluated, like
+    // everything else that looks back (ngspice's `CKTrhsOld`).
+    let seen = match &start {
+        Some(l) if !l.x.is_empty() => &l.x,
+        _ => &x,
+    };
+    let mut lines = tline::start(c, layout, seen, run.uic);
     // Lossy lines keep every accepted point for their convolutions.
-    let mut ltra = super::ltra::Lines::start(c, layout, &x, run.uic);
+    let mut ltra = super::ltra::Lines::start(c, layout, seen, run.uic);
     let ltra_control = ltra.lte_control(c);
+    let mut guard = tline::Guard::new(&lines, bps.len(), run.tstop);
     let (formula, max_order) = match c.method {
         Method::Trapezoidal => (Formula::Trapezoidal, opt.maxord.clamp(1, 2)),
         // With devices, orders above ngspice's second gain no accuracy
@@ -915,10 +922,8 @@ fn march(
         } else {
             Vec::new()
         };
-        let new_states = {
-            let x = if nonlinear { &loads.x } else { &x_new };
-            map.after_step(c, layout, x, step, &ih, &new_dev)
-        };
+        let seen = if nonlinear { &loads.x } else { &x_new };
+        let new_states = map.after_step(c, layout, seen, step, &ih, &new_dev);
         let lte_new = map.lte_states(c, &new_states, &new_dev, Some((step, &lte_ih)));
 
         // Truncation error check (skipped for the very first step, whose
@@ -927,7 +932,7 @@ fn march(
         let mut next_delta = delta;
         if !first {
             let sw_limit = crate::devices::switch::step_limit(c, &sw, delta)
-                .min(tline::step_limit(c, layout, &lines, &x_new, t_new, &deltas));
+                .min(tline::step_limit(c, layout, &lines, seen, t_new, &deltas));
             // Lossy lines that check their convolution error start from the
             // limits of the devices ngspice asks before them.
             let line_limit = |ord: usize| {
@@ -946,7 +951,7 @@ fn march(
                 } else {
                     f64::INFINITY
                 };
-                ltra.step_limit(c, layout, &x_new, t_new, &ltra_inputs, before)
+                ltra.step_limit(c, layout, seen, t_new, &ltra_inputs, before)
             };
             let lte = |ord: usize| {
                 let growth = if ord > 2 { HIGH_ORDER_GROWTH } else { 2.0 };
@@ -1025,11 +1030,12 @@ fn march(
             p.q[0] = n.q;
             p.last_i = n.i;
         }
-        for time in tline::accept(c, layout, &mut lines, &x_new, t_new, &deltas, min_break) {
-            tline::set_break(&mut bps, time, t_new, min_break, run.tstop);
-        }
-        for time in ltra.accept(c, layout, &x_new, t_new) {
-            tline::set_break(&mut bps, time, t_new, min_break, run.tstop);
+        let mut bends = tline::accept(c, layout, &mut lines, seen, t_new, &deltas, min_break);
+        bends.extend(ltra.accept(c, layout, seen, t_new));
+        for time in bends {
+            if guard.allows(&bps, bps.len() - bp, time) {
+                tline::set_break(&mut bps, time, t_new, min_break, run.tstop);
+            }
         }
         for p in &mut pulses {
             p.accept(t_new, ts, min_break, &mut bps);

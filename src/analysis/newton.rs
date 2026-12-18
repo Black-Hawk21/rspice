@@ -13,7 +13,7 @@
 //! in [`super::tran`].
 
 use super::mna::{Layout, Step};
-use crate::circuit::Circuit;
+use crate::circuit::{Circuit, ElementKind};
 use crate::devices::bjt::ExcessStep;
 use crate::devices::switch::{FirstMode, SwitchStates};
 use crate::devices::{
@@ -83,6 +83,26 @@ fn avg_meyer(e: &Eval, h: &ChargeHistory) -> Mat {
 fn same_to_round_off(a: &[f64], b: &[f64]) -> bool {
     let scale = a.iter().fold(0.0f64, |m, v| m.max(v.abs()));
     a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1e-12 * scale)
+}
+
+/// How far round-off alone can move each branch current of the solution `x`
+/// of the linear system `m`, whose first `nodes` rows are Kirchhoff's current
+/// law: a small multiple of the last digit of the currents it balances.
+fn current_round_off(m: &Matrix, x: &[f64], nodes: usize) -> Vec<f64> {
+    const DIGITS: f64 = 1e-14;
+    let mut sums = vec![0.0; nodes];
+    for (r, k, v) in m.entries() {
+        if r < nodes {
+            sums[r] += (v * x[k]).abs();
+        }
+    }
+    let mut noise = vec![0.0f64; x.len() - nodes];
+    for (r, k, v) in m.entries() {
+        if r < nodes && k >= nodes && v != 0.0 {
+            noise[k - nodes] = noise[k - nodes].max(DIGITS * sums[r] / v.abs());
+        }
+    }
+    noise
 }
 
 /// Currents and conductances of one device at its last evaluation.
@@ -413,6 +433,16 @@ fn newton_counted(
         }
     }
     let branch = Layout::new(c, &[]).branch;
+    // Absolute tolerance of every unknown. The port currents of transmission
+    // lines are tested like voltages, as ngspice creates them (`CKTmkVolt` in
+    // `trasetup.c`, `ltraset.c`).
+    let mut tols = vec![c.options.vntol; x.len()];
+    for (e, row) in c.elements.iter().zip(&branch) {
+        let line = matches!(e.kind, ElementKind::TLine { .. } | ElementKind::Ltra { .. });
+        if let (Some(row), false) = (row, line) {
+            tols[*row] = c.options.abstol;
+        }
+    }
     let mut two_back: Option<Vec<f64>> = None;
     let mut evaluated = vec![Evaluated::default(); c.devices.len()];
     for iter in 0..=max_iter {
@@ -551,13 +581,13 @@ fn newton_counted(
         if x_new.iter().any(|v| !v.is_finite()) {
             return Err(NrFailure::NoConvergence);
         }
-        let opt = &c.options;
-        let close = |a: &[f64], b: &[f64], tol: f64| {
-            let mut pairs = a.iter().zip(b);
-            pairs.all(|(&a, &b)| (a - b).abs() <= opt.reltol * a.abs().max(b.abs()) + tol)
+        let close = |a: &[f64], b: &[f64]| {
+            let mut pairs = a.iter().zip(b).zip(&tols);
+            pairs.all(|((&a, &b), tol)| {
+                (a - b).abs() <= c.options.reltol * a.abs().max(b.abs()) + tol
+            })
         };
-        let converged = close(&x_new[..nodes], &x[..nodes], opt.vntol)
-            && close(&x_new[nodes..], &x[nodes..], opt.abstol);
+        let converged = close(&x_new, x);
         // With tight tolerances the round-off of the node voltages alone can
         // make a branch current alternate between two values for ever: take
         // the midpoint. Cycles in which a voltage moves are left to fail, as
@@ -565,9 +595,19 @@ fn newton_counted(
         // not a solution, and the shorter step ngspice goes on with decides
         // which solution the circuit follows.
         let mut x_new = x_new;
+        let mut converged = converged;
+        if iter >= 20 && !converged && same_to_round_off(&x_new[..nodes], &x[..nodes]) {
+            // At very short steps the capacitor currents at a node are large
+            // and cancel to far fewer digits than ABSTOL asks for.
+            let noise = current_round_off(&m, &x_new, nodes);
+            converged = (nodes..x_new.len()).all(|k| {
+                let tol = c.options.reltol * x_new[k].abs().max(x[k].abs()) + tols[k];
+                (x_new[k] - x[k]).abs() <= tol.max(noise[k - nodes])
+            });
+        }
         if iter >= 20 && !converged && same_to_round_off(&x_new[..nodes], &x[..nodes]) {
             if let Some(older) = &two_back {
-                if close(&x_new[nodes..], &older[nodes..], opt.abstol) {
+                if close(&x_new, older) {
                     for (n, o) in x_new.iter_mut().zip(x.iter()) {
                         *n = 0.5 * (*n + o);
                     }

@@ -452,3 +452,32 @@ fn ltra_pulse_converges_with_the_step() {
     println!("{err:e}");
     assert!(err < 1e-3, "{err}");
 }
+
+/// Lines into nonlinear loads with TMAX beyond the delay, where ngspice 42
+/// sets breakpoints on round-off until it stops with "Timestep too small"
+/// (clamp) or never ends (two lines). rspice must finish, in a reasonable
+/// number of steps, near the waveform at fine steps.
+#[test]
+fn line_breakpoints_do_not_breed() {
+    let head = "lines\n.model d d(is=1e-13 rs=5 cjo=2p tt=2n)\nVDD vdd 0 5\n";
+    let clamp = "VIN in 0 PULSE(0 5 50n 20n 20n 200n 500n)\nRS in a 25\n\
+                 T1 a 0 b 0 Z0=50 TD=3n\nD1 b vdd d\nD2 0 b d\nCB b 0 3p\n\
+                 RO b out 10\nCO out 0 1p\n";
+    let mos = "VIN in 0 PULSE(0 5 50n 5n 5n 200n 500n)\nRS in a 25\n\
+               .model m nmos(level=1 vto=1 kp=5m tox=20n cgso=3e-10 cgdo=3e-10 cbd=1p cbs=1p)\n\
+               T1 a 0 b 0 Z0=50 TD=3n\nM1 out b 0 0 m W=50u L=2u\nRL vdd out 200\n\
+               CL out 0 2p\nCB b 0 1p\n";
+    for circuit in [clamp, mos] {
+        let (fine, _) = sim(&format!("{head}{circuit}.tran 2n 1u 0 0.5n\n"));
+        let (w, stats) = sim(&format!("{head}{circuit}.tran 2n 1u 0 20n\n"));
+        println!("{stats:?}");
+        assert!(stats.accepted < 100_000, "{stats:?}");
+        let n = 2000;
+        let square = |k: usize| {
+            let t = 1e-6 * k as f64 / n as f64;
+            (w.at("v(out)", t).unwrap() - fine.at("v(out)", t).unwrap()).powi(2)
+        };
+        let rms = ((0..=n).map(square).sum::<f64>() / n as f64).sqrt();
+        assert!(rms < 0.1, "{rms} V");
+    }
+}

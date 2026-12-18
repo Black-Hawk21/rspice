@@ -1,6 +1,6 @@
 # rspice vs ngspice 42: status and what is missing
 
-## Fixes still to do (as of 18 Dec 2026)
+## Fixes still to do (as of 19 Dec 2026)
 
 Collected from every round below; the history after this list is kept as
 written. Ordered roughly from least to most work.
@@ -22,7 +22,9 @@ gaps" at the end)
   out one unit in the last place early or late, ngspice takes a different
   step from there, and so may rspice (about 4% of random decks; not fixable,
   see the next section).
-- `T` lines into ringing nonlinear loads: breakpoints can differ (<0.5%).
+- `T` lines where a wave settles: ngspice sets breakpoints on round-off, and
+  its time points then depend on the last digit (not fixable, see the next
+  section).
 - LTRA `trytocompact`: rspice's own test for droppable points (ngspice's
   lets errors grow without limit); error on lossy RLC lines still grows
   slowly with run length (1% of the swing after 1.5 us at default
@@ -34,6 +36,42 @@ VBIC Qbcx stamp (QCO with GAMM); `.disto` 2f1-f2 of MOS levels 1-3; `.disto`
 includes devices ngspice treats as linear (BSIM3, VBIC, MOS6); LTRA RLC
 convolution (two errors fixed); diode RS noise (ngspice scales by AREA
 twice); `.sens` with `U` lines.
+
+## Transmission lines into nonlinear loads (19 Dec 2026)
+
+This was worse than the <0.5% listed: on random decks with diode, MOSFET and
+BJT loads the time points mostly differed from ngspice's, and some decks never
+finished. Now switching edges into such loads (clamp diodes, MOSFET, BJT; TMAX
+up to 2 ns, both methods) take ngspice 42's time points exactly and agree
+within 1 mV, also through lossless `O` lines. (Lossy ones still differ by the
+convolution errors of ngspice that rspice does not have.) Causes:
+
+- `T` and `O` lines take their waves, in the delay table as well as in the
+  tests for bends (`tratrunc.c`, `traacct.c`, and the same in `ltra`), from
+  the last evaluated iterate (`CKTrhsOld`), not from the solution.
+- ngspice creates the port currents of lines as voltages (`CKTmkVolt` in
+  `trasetup.c`, `ltraset.c`), so Newton tests them against VNTOL instead of
+  ABSTOL.
+
+**Breakpoints that breed.** A line sets a breakpoint wherever the slope of a
+wave changes sign by more than 1 V/s. On a settled line that is every other
+point, on round-off alone; each breakpoint brings a dozen short steps, which do
+the same one delay later. With TMAX beyond the delay this can grow without
+limit. ngspice 42 then takes up to 750000 points, never ends, or stops with
+"Timestep too small" (about a quarter of the random decks at TMAX = 20 ns).
+rspice keeps ngspice's rule while fewer than 1000 breakpoints per line are
+pending (runs that ngspice finishes normally stay under 100) and after that
+keeps them at least TD/50, or TSTOP/20000, apart. Also, at steps of 1e-17 s a
+supply current cannot settle to ABSTOL, as the capacitor currents it balances
+cancel to fewer digits; after 20 iterations rspice accepts it once it moves no
+more than that round-off. All 510 random decks tried finish, within a second.
+
+What cannot be matched: where those breakpoints are set on round-off, the
+last digit decides, as it does when a diode sits at 0 V until the first wave
+arrives (the sign of 1e-39 V then steers `DEVpnjlim`). Over 1 us at TMAX =
+2 ns, 21 of 40 random decks take ngspice's time points throughout. ngspice
+compared with itself, with one resistor changed by 2e-14 of its value, does so
+in 23 of 40. The linear `tran_tline_short` example (0.07%) is such a case.
 
 ## All other devices at coarse steps (18 Dec 2026, third round)
 
@@ -415,7 +453,6 @@ results; **port** = translate ngspice's C (BSD-3, attribution kept in the file).
 ## Known model gaps in what exists
 
 - BSIM3: `NQSMOD=1`, `ACM>0`.
-- `T` lines into ringing nonlinear loads: the slope-change breakpoint test fires on 1e-10 V noise, so breakpoints can differ from ngspice (seen <0.5%).
 - Noise of the new elements (controlled sources are noiseless in ngspice too; switches have thermal noise of their resistance).
 - `.sens`: AC values differ from ngspice 42's, which are wrong.
 - VDMOS, VBIC: no self-heating. ngspice's own VBIC transients with QCO and GAMM depend on the time step (its Qbcx stamp bug); rspice's do not.
@@ -430,5 +467,6 @@ results; **port** = translate ngspice's C (BSD-3, attribution kept in the file).
 - Transients with BJTs or diodes differed from ngspice by up to 0.3% at the default RELTOL and TMAX, and by much more at coarse steps: ngspice keeps the charges of its second-to-last Newton iterate. *Fixed 18 Dec, see the section at the top.*
 - Plain diodes with transit time: reverse-recovery ringing into an inductor differed from ngspice by about 1%. *Fixed 18 Dec, see the section at the top.*
 - VBIC with `RCI=0` or `RBI=0` never conducted. *Fixed 18 Dec.*
+- `T` lines into ringing nonlinear loads: breakpoints could differ from ngspice, and some decks never finished. *Fixed 19 Dec, see the section at the top.*
 - BJT: `M=` was not supported. *Fixed 17 Dec.*
 - Uniform RC line `U` was missing (row 20). *Fixed 17 Dec.*
