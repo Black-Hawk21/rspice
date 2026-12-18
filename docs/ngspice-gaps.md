@@ -1,4 +1,4 @@
-# rspice vs ngspice 42: status and what is missing
+https://github.com/Black-Hawk21/rspice# rspice vs ngspice 42: status and what is missing
 
 ## Fixes still to do (as of 17 Dec 2026)
 
@@ -18,11 +18,11 @@ written. Ordered roughly from least to most work.
 
 **Known differences from ngspice still open** (details under "Known model
 gaps" at the end)
-- Two MOSFETs sharing a drain node whose only capacitance is their Meyer
-  gate-drain capacitance can converge to a different transient (one device
-  on such a node matches since 15 Dec).
 - MOSFET levels 1/3 Meyer capacitances under `method=gear` or coarse
-  trapezoidal steps: up to ~1% at fast edges.
+  trapezoidal steps: up to ~1% at fast edges. (Since 18 Dec seen only with
+  `maxord` above 2: rspice then raises the order, ngspice 42's `dctran.c`
+  never goes above 2. With drains that have only Meyer capacitances this can
+  be far more than 1%.)
 - Diodes with transit time: reverse-recovery ringing into an inductor
   differs by ~1% (trapezoidal ringing phase).
 - Transients with BJTs or diodes: up to 0.3% at default RELTOL (ngspice keeps
@@ -39,6 +39,41 @@ VBIC Qbcx stamp (QCO with GAMM); `.disto` 2f1-f2 of MOS levels 1-3; `.disto`
 includes devices ngspice treats as linear (BSIM3, VBIC, MOS6); LTRA RLC
 convolution (two errors fixed); diode RS noise (ngspice scales by AREA
 twice); `.sens` with `U` lines.
+
+## MOSFETs sharing a drain without other capacitance (18 Dec 2026)
+
+Meyer capacitances jump at the edges of the operating regions. Where they are
+a node's only capacitance, a time point can have several solutions, and the
+one Newton finds depends on every detail of the iteration. For MOSFET levels
+1, 2, 3, 6 and 9 rspice now takes ngspice 42's path, checked iteration by
+iteration against an ngspice built with a trace in `niiter.c` (parallel
+drains, stacked, source-coupled, diode- and source-follower-loaded):
+
+- The state carried to the next time point (voltages, capacitances, charges)
+  is that of the device's last evaluation, not that of the solution of the
+  last linear system; the same at the end of the operating point. The first
+  iteration extrapolates these voltages and charges, overlap part included,
+  and the very first step starts without gate capacitances (`INITTRAN`).
+- An operating point always ends with a free iteration (`INITFLOAT`) after
+  `INITFIX` has converged, not only with `.nodeset` or `OFF`.
+- `DEVpnjlim` and `DEVfetlim` are those of ngspice 42 (rspice had older
+  forms); in reverse mode the bulk-drain voltage is the one before
+  `DEVlimvds`; level 1 has ngspice's hand-written body transconductance for
+  forward bulk bias.
+- A two-cycle of the iteration is cut short at its midpoint only when it is
+  round-off in a branch current. Otherwise the step fails and is shortened,
+  as in ngspice, and so it is when the matrix becomes singular at a stray
+  iterate.
+- ngspice's device convergence tests (`mos1conv.c` etc.) have no effect:
+  `NIiter` overwrites `CKTnoncon` with the return value of `NIconvTest`.
+- Complementary pairs with no load capacitance at all (inverter, NAND) stop
+  with "Timestep too small" in ngspice 42 on many decks; rspice stops at the
+  same time points.
+
+On 291 random two- and three-transistor decks (all levels, trapezoidal, Gear
+and XMU) that both finish, the largest difference went from 71% of the swing
+to 0.13%. What is left is mostly that ngspice prints its second-to-last
+iterate.
 
 ## PTF and the remaining `.sens` parameters (17 Dec 2026, second round)
 
@@ -322,7 +357,6 @@ results; **port** = translate ngspice's C (BSD-3, attribution kept in the file).
 - Noise of the new elements (controlled sources are noiseless in ngspice too; switches have thermal noise of their resistance).
 - Transients with BJTs or diodes differ from ngspice by up to 0.3% at the default RELTOL: ngspice keeps the charges of its second-to-last Newton iterate, rspice those of the converged solution (it is within 1e-6 of the RELTOL=1e-6 result). With tight tolerances both agree to about 1e-6.
 - `.sens`: AC values differ from ngspice 42's, which are wrong.
-- Two MOSFETs sharing a drain node whose only capacitance is their Meyer gate-drain capacitance can still converge to a different transient than ngspice (one device on such a node now matches).
 - VDMOS, VBIC: no self-heating. ngspice's own VBIC transients with QCO and GAMM depend on the time step (its Qbcx stamp bug); rspice's do not.
 - Plain diodes with transit time: reverse-recovery ringing into an inductor differs from ngspice by about 1% (trapezoidal ringing phase).
 
@@ -330,6 +364,7 @@ results; **port** = translate ngspice's C (BSD-3, attribution kept in the file).
 - BJT: ngspice 42 also puts GMIN across the substrate junction (internal collector to ground for a 3-terminal BJT); rspice had no substrate node, so a large `.options gmin` changed the collector current slightly differently (0.5 uA at GMIN = 1e-7 and 5 V). *Fixed 15 Dec: substrate node and junction with GMIN.*
 - `.sens`: only element values; ngspice also lists every semiconductor parameter. *Fixed 15 Dec for D, Q, J, M levels 1-3, 6, 9, and 17 Dec for BSIM3, VBIC and VDMOS.*
 - BJT: excess phase PTF was ignored with a warning. *Fixed 17 Dec.*
-- A MOSFET whose drain node has no capacitance other than its own Meyer gate-drain capacitance (a resistor-loaded switch with no load capacitor) could differ from ngspice by several percent at the switching edges (levels 1 and 2 alike). *Fixed 15 Dec (100-iteration floor, Meyer charge prediction, ngspice 42's `DEVqmeyer`); two such devices on one node still differ, see above.*
+- A MOSFET whose drain node has no capacitance other than its own Meyer gate-drain capacitance (a resistor-loaded switch with no load capacitor) could differ from ngspice by several percent at the switching edges (levels 1 and 2 alike). *Fixed 15 Dec (100-iteration floor, Meyer charge prediction, ngspice 42's `DEVqmeyer`); two such devices on one node still differed then.*
+- Two MOSFETs sharing a drain node whose only capacitance is their Meyer gate-drain capacitance could converge to a different transient than ngspice. *Fixed 18 Dec, see the section at the top.*
 - BJT: `M=` was not supported. *Fixed 17 Dec.*
 - Uniform RC line `U` was missing (row 20). *Fixed 17 Dec.*

@@ -101,12 +101,12 @@ pub fn dc_sweep(c: &Circuit) -> Result<Waveforms, SimError> {
                     crate::devices::switch::FirstMode::Init
                 };
                 let x = match newton::solve_dc_last(&sub, &m, &b, start, &mut sw) {
-                    Ok(x) => Ok(x),
+                    Ok((x, _)) => Ok(x),
                     // ngspice's last resort, as for an operating point.
                     Err((e, last)) => {
                         sw.commit();
                         match super::tran::transient_op(&sub, &layout, 0.0, last, sw.clone()) {
-                            Ok((x, s)) => {
+                            Ok((x, s, _)) => {
                                 sw = s;
                                 Ok(x)
                             }

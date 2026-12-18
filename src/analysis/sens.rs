@@ -847,7 +847,10 @@ mod tests {
             } else {
                 5e-3
             };
-            if (s - fd).abs() > tol * fd.abs().max(s.abs()) + 1e-9 {
+            // Round-off of the solution over the 1e-6 relative step that
+            // `sens_dc` takes (m2:rd: 1e-13 V over 1e-5 ohm).
+            let noise = 200.0 * f64::EPSILON * solve(&c).abs() / (1e-6 * v0.abs());
+            if (s - fd).abs() > tol * fd.abs().max(s.abs()) + noise.max(1e-9) {
                 fails.push(format!("{name}: {s:e}, finite difference {fd:e}"));
             }
             checked += 1;

@@ -504,19 +504,29 @@ pub fn terminal_voltages(d: &Device, x: &[f64]) -> [f64; MAX_TERMINALS] {
     v
 }
 
-/// SPICE junction voltage limiting.
+/// Junction voltage limiting, as ngspice 42's `DEVpnjlim`: besides the
+/// forward steps of the original SPICE it also limits large steps into
+/// reverse bias.
 pub(crate) fn pnjlim(vnew: f64, vold: f64, vt: f64, vcrit: f64) -> (f64, bool) {
     if vnew > vcrit && (vnew - vold).abs() > 2.0 * vt {
         if vold > 0.0 {
-            let arg = 1.0 + (vnew - vold) / vt;
+            // |arg| > 2 here, so the logarithms exist.
+            let arg = (vnew - vold) / vt;
             if arg > 0.0 {
-                (vold + vt * arg.ln(), true)
+                (vold + vt * (2.0 + (arg - 2.0).ln()), true)
             } else {
-                (vcrit, true)
+                (vold - vt * (2.0 + (2.0 - arg).ln()), true)
             }
         } else {
             (vt * (vnew / vt).ln(), true)
         }
+    } else if vnew < 0.0 {
+        let lowest = if vold > 0.0 {
+            -vold - 1.0
+        } else {
+            2.0 * vold - 1.0
+        };
+        (vnew.max(lowest), vnew < lowest)
     } else {
         (vnew, false)
     }

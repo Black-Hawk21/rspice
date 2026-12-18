@@ -352,7 +352,8 @@ const G: usize = 1;
 const S: usize = 2;
 const BK: usize = 3;
 
-/// `sqrt(phi - vbs)`, continued smoothly for forward bulk bias as SPICE does.
+/// `sqrt(phi - vbs)`, continued along its tangent for forward bulk bias as
+/// SPICE does.
 fn sarg<const N: usize>(vbs: Dual<N>, phi: f64) -> Dual<N> {
     if vbs.v <= 0.0 {
         (phi - vbs).sqrt()
@@ -360,6 +361,20 @@ fn sarg<const N: usize>(vbs: Dual<N>, phi: f64) -> Dual<N> {
         let s = phi.sqrt();
         (s - vbs / (2.0 * s)).max(Dual::cst(0.0))
     }
+}
+
+/// [`sarg`] with the hand-written derivative of ngspice's `mos1load.c`,
+/// `-1 / (2 sarg)` for either bias. It is not exact for forward bias, but it
+/// decides the path of the Newton iteration when a drain swings past the
+/// bulk, and the body transconductance in `.ac`.
+fn sarg1<const N: usize>(vbs: Dual<N>, phi: f64) -> Dual<N> {
+    let mut s = sarg(vbs, phi);
+    if vbs.v > 0.0 && s.v > 0.0 {
+        for (o, v) in s.d.iter_mut().zip(vbs.d) {
+            *o = -v / (2.0 * s.v);
+        }
+    }
+    s
 }
 
 /// Bulk junction current as in ngspice's `mos1load.c`: the ideal diode,
@@ -505,7 +520,7 @@ impl Mosfet {
 
     fn von<const N: usize>(&self, vbs: Dual<N>) -> Dual<N> {
         let m = &self.model;
-        self.vbi + m.gamma * sarg(vbs, m.phi)
+        self.vbi + m.gamma * sarg1(vbs, m.phi)
     }
 
     fn sat_currents(&self) -> (f64, f64) {
@@ -1387,13 +1402,15 @@ impl Mosfet {
                 // Limit the junction that is forward biased in this mode
                 // (SPICE's MOS1load): bulk-source in forward mode,
                 // bulk-drain in reverse mode.
+                // The bulk-drain voltage is the one before `limvds`.
+                let vbd = internal(new).2 - internal(new).1;
                 let (is_d, is_s) = self.sat_currents();
                 let l = if vds >= 0.0 {
                     let (vb, l) = pnjlim(vbs, bs_o, self.vt, vcrit(self.vt, is_s));
                     vbs = vb;
                     l
                 } else {
-                    let (vbd, l) = pnjlim(vbs - vds, bs_o - ds_o, self.vt, vcrit(self.vt, is_d));
+                    let (vbd, l) = pnjlim(vbd, bs_o - ds_o, self.vt, vcrit(self.vt, is_d));
                     vbs = vbd + vds;
                     l
                 };
@@ -1408,18 +1425,20 @@ impl Mosfet {
                 }
             }
         }
-        let mut out = new;
-        out[G] = new[S] + p * vgs;
-        out[D] = new[S] + p * vds;
-        out[BK] = new[S] + p * vbs;
+        // Relative to the source: only differences matter, and a stray
+        // iterate of 1e7 V would swallow their digits.
+        let mut out = [0.0; MAX_TERMINALS];
+        out[G] = p * vgs;
+        out[D] = p * vds;
+        out[BK] = p * vbs;
         (out, limited)
     }
 }
 
-/// SPICE `DEVfetlim`: limit gate voltage steps around threshold.
+/// ngspice 42's `DEVfetlim`: limit gate voltage steps around threshold.
 pub(crate) fn fetlim(mut vnew: f64, vold: f64, vto: f64) -> f64 {
     let vtsthi = (2.0 * (vold - vto)).abs() + 2.0;
-    let vtstlo = vtsthi / 2.0 + 2.0;
+    let vtstlo = (vold - vto).abs() + 1.0;
     let vtox = vto + 3.5;
     let delv = vnew - vold;
     if vold >= vto {

@@ -16,15 +16,23 @@ use super::mna::{Layout, Step};
 use crate::circuit::Circuit;
 use crate::devices::bjt::ExcessStep;
 use crate::devices::switch::{FirstMode, SwitchStates};
-use crate::devices::{terminal_voltages, Eval, Mat, MAX_TERMINALS};
+use crate::devices::{
+    cap_between, terminal_voltages, Device, DeviceKind, Eval, Mat, MAX_TERMINALS,
+};
 use crate::linalg::{Lu, Matrix};
 
 pub const DC_MAX_ITER: usize = 150;
 
+/// The voltages every device was last evaluated at (after limiting).
+pub type Loads = Vec<[f64; MAX_TERMINALS]>;
+
 /// Charge-storage state of one device at the last accepted time point.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ChargeHistory {
+    /// Terminal voltages the state below was evaluated at.
     pub v: [f64; MAX_TERMINALS],
+    /// `v` at the accepted point before this one (for the predictor).
+    pub v_prev: [f64; MAX_TERMINALS],
     pub q: [f64; MAX_TERMINALS],
     /// Capacitive current into each terminal (charge and Meyer parts).
     pub i: [f64; MAX_TERMINALS],
@@ -41,8 +49,8 @@ pub struct ChargeHistory {
     pub qlte: [f64; MAX_TERMINALS],
     /// The Meyer part of `qlte`.
     pub qlte_meyer: [f64; MAX_TERMINALS],
-    /// `qm` at the accepted point before this one (for the predictor).
-    pub qm_prev: [f64; MAX_TERMINALS],
+    /// `qlte` at the accepted point before this one (for the predictor).
+    pub qlte_prev: [f64; MAX_TERMINALS],
     /// Delayed forward transport current of a BJT with excess phase (PTF)
     /// at this accepted point and the one before it (ngspice's `cexbc`).
     pub excess: [f64; 2],
@@ -57,6 +65,27 @@ fn avg_meyer(e: &Eval, h: &ChargeHistory) -> Mat {
         }
     }
     m
+}
+
+/// Whether two sets of node voltages differ by no more than the round-off of
+/// solving for them, judged by the largest voltage.
+fn same_to_round_off(a: &[f64], b: &[f64]) -> bool {
+    let scale = a.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1e-12 * scale)
+}
+
+/// Whether `d` has gate capacitances of the Meyer kind, whose charge
+/// depends on the path taken and not only on the present voltages.
+fn has_meyer(d: &Device) -> bool {
+    matches!(d.kind, DeviceKind::Mosfet(_) | DeviceKind::Vdmos(_))
+}
+
+/// Whether `d` carries its state from its last evaluation to the next time
+/// point ([`charge_history`]): the MOSFETs, levels 1, 2, 3, 6 and 9.
+/// (ngspice does this for every device; the others here start from the
+/// converged solution.)
+fn keeps_last_load(d: &Device) -> bool {
+    matches!(d.kind, DeviceKind::Mosfet(_))
 }
 
 /// How charges are treated: ignored (DC) or integrated over a step.
@@ -75,6 +104,11 @@ pub enum Integration<'a> {
         prev: &'a [f64],
         /// Time at the end of the step (read by behavioural sources).
         time: f64,
+        /// History term of each device's truncation-error charges
+        /// ([`ChargeHistory::qlte`]).
+        slot_ih: &'a [[f64; MAX_TERMINALS]],
+        /// The first step after t = 0 (ngspice's `MODEINITTRAN`).
+        first: bool,
         /// `delta / delta_old`: on the first iteration the Meyer charges
         /// are extrapolated from the last two points by this factor, as
         /// ngspice's MOSFETs do in `MODEINITPRED`.
@@ -113,6 +147,34 @@ fn total_charge(e: &Eval, v: &[f64; MAX_TERMINALS], h: &ChargeHistory) -> [f64; 
     q
 }
 
+/// A device's truncation-error charges for a step ending at voltages `v`
+/// with device state `e`: the total and its Meyer part. The Meyer part is
+/// integrated over the step with the average of the capacitances at its two
+/// ends, as in ngspice; without a history (the transient's starting point)
+/// it is `C v`.
+fn slot_charges(
+    d: &Device,
+    e: &Eval,
+    v: &[f64; MAX_TERMINALS],
+    hist: Option<&ChargeHistory>,
+) -> ([f64; MAX_TERMINALS], [f64; MAX_TERMINALS]) {
+    let mut total = e.qlte;
+    let mut part = [0.0; MAX_TERMINALS];
+    for (s, slot) in d.lte_slots().iter().enumerate() {
+        let Some((a, b)) = *slot else { continue };
+        let vab = v[a] - v[b];
+        part[s] = match hist {
+            None => -e.meyer[a][b] * vab,
+            Some(h) => {
+                let cavg = -0.5 * (e.meyer[a][b] + h.meyer[a][b]);
+                h.qlte_meyer[s] + cavg * (vab - (h.v[a] - h.v[b]))
+            }
+        };
+        total[s] += part[s];
+    }
+    (total, part)
+}
+
 /// Capacitive terminal currents, `ag[0] * Q + history`.
 fn cap_currents(
     q: &[f64; MAX_TERMINALS],
@@ -128,12 +190,27 @@ fn cap_currents(
 
 /// Device charge state at solution `x`: the starting point of a transient
 /// (`Integration::Dc`, no current) or the state after an accepted step.
-pub fn charge_history(c: &Circuit, x: &[f64], integ: Integration) -> Vec<ChargeHistory> {
+///
+/// `loads` are the voltages each device was last evaluated at
+/// ([`newton`]). MOSFETs keep their state from
+/// there, as ngspice does, and not from `x`, the solution of that last
+/// linear system: where Meyer capacitances are all a node has, the two can
+/// lie on different sides of a jump of the capacitance, and the next time
+/// points then follow another solution than ngspice's.
+pub fn charge_history(
+    c: &Circuit,
+    x: &[f64],
+    loads: Option<&Loads>,
+    integ: Integration,
+) -> Vec<ChargeHistory> {
     c.devices
         .iter()
         .enumerate()
         .map(|(k, d)| {
-            let v = terminal_voltages(d, x);
+            let v = match loads {
+                Some(l) if keeps_last_load(d) => l[k],
+                _ => terminal_voltages(d, x),
+            };
             let e = d.eval(&v);
             let excess = match (d.excess_phase(), integ) {
                 (None, _) => [0.0; 2],
@@ -153,9 +230,9 @@ pub fn charge_history(c: &Circuit, x: &[f64], integ: Integration) -> Vec<ChargeH
                     [q.excess_filter(&v, &filter).v, past[0]]
                 }
             };
-            let qm_prev = match integ {
-                Integration::Tran { hist, .. } => hist[k].qm,
-                Integration::Dc => [0.0; MAX_TERMINALS],
+            let v_prev = match integ {
+                Integration::Tran { hist, .. } => hist[k].v,
+                Integration::Dc => v,
             };
             let (i, qm) = match integ {
                 Integration::Tran { step, hist, ih, .. } => {
@@ -168,33 +245,24 @@ pub fn charge_history(c: &Circuit, x: &[f64], integ: Integration) -> Vec<ChargeH
                 }
                 Integration::Dc => ([0.0; MAX_TERMINALS], [0.0; MAX_TERMINALS]),
             };
-            let mut qlte_meyer = [0.0; MAX_TERMINALS];
-            for (s, slot) in d.lte_slots().iter().enumerate() {
-                let Some((a, b)) = *slot else { continue };
-                let vab = v[a] - v[b];
-                qlte_meyer[s] = match integ {
-                    // ngspice's transient operating point: C v.
-                    Integration::Dc => -e.meyer[a][b] * vab,
-                    Integration::Tran { hist, .. } => {
-                        let h = &hist[k];
-                        let cavg = -0.5 * (e.meyer[a][b] + h.meyer[a][b]);
-                        h.qlte_meyer[s] + cavg * (vab - (h.v[a] - h.v[b]))
-                    }
-                };
-            }
-            let mut qlte = e.qlte;
-            for (q, m) in qlte.iter_mut().zip(qlte_meyer) {
-                *q += m;
-            }
+            let (qlte, qlte_meyer) = match integ {
+                Integration::Dc => slot_charges(d, &e, &v, None),
+                Integration::Tran { hist, .. } => slot_charges(d, &e, &v, Some(&hist[k])),
+            };
+            let qlte_prev = match integ {
+                Integration::Dc => qlte,
+                Integration::Tran { hist, .. } => hist[k].qlte,
+            };
             ChargeHistory {
                 v,
+                v_prev,
                 q: e.q,
                 i,
                 qm,
                 meyer: e.meyer,
                 qlte,
                 qlte_meyer,
-                qm_prev,
+                qlte_prev,
                 excess,
             }
         })
@@ -202,7 +270,8 @@ pub fn charge_history(c: &Circuit, x: &[f64], integ: Integration) -> Vec<ChargeH
 }
 
 /// Newton-Raphson from `x`, on the linear system `a`, `b` plus the devices.
-/// `gshunt` is added from every node to ground (GMIN stepping).
+/// `gshunt` is added from every node to ground (GMIN stepping). Also returns
+/// the voltages the devices were evaluated at in the last iteration.
 #[allow(clippy::too_many_arguments)]
 pub fn newton(
     c: &Circuit,
@@ -213,7 +282,7 @@ pub fn newton(
     gshunt: f64,
     max_iter: usize,
     sw: &mut SwitchStates,
-) -> Result<Vec<f64>, NrFailure> {
+) -> Result<(Vec<f64>, Loads), NrFailure> {
     newton_scaled(c, a, b, x, integ, gshunt, max_iter, sw, 1.0)
 }
 
@@ -230,18 +299,18 @@ fn newton_scaled(
     max_iter: usize,
     sw: &mut SwitchStates,
     src_fact: f64,
-) -> Result<Vec<f64>, NrFailure> {
+) -> Result<(Vec<f64>, Loads), NrFailure> {
     let mut iters = 0;
     let mut x = x;
-    newton_counted(
+    let loads = newton_counted(
         c, a, b, &mut x, integ, gshunt, max_iter, sw, &mut iters, src_fact,
     )?;
-    Ok(x)
+    Ok((x, loads))
 }
 
 /// ngspice's `INITF` phases of an operating point (`niiter.c`): the first
-/// iteration (`MODEINITJCT`) and those after it until no junction voltage
-/// was limited (`MODEINITFIX`) hold `.nodeset` nodes at their values and
+/// iteration (`MODEINITJCT`) and those after it until they converge
+/// (`MODEINITFIX`) hold `.nodeset` nodes at their values and
 /// `OFF` devices at zero bias; after that (`MODEINITFLOAT`) everything is
 /// free.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -252,7 +321,8 @@ enum Phase {
 }
 
 /// [`newton`] in place on `x`, adding the number of iterations taken to
-/// `iters`. On failure `x` holds the last iterate.
+/// `iters`. On failure `x` holds the last iterate. Returns the voltages each
+/// device was evaluated at in the last iteration.
 #[allow(clippy::too_many_arguments)]
 fn newton_counted(
     c: &Circuit,
@@ -265,15 +335,13 @@ fn newton_counted(
     sw: &mut SwitchStates,
     iters: &mut usize,
     src_fact: f64,
-) -> Result<(), NrFailure> {
+) -> Result<Loads, NrFailure> {
     // ngspice 42's NIiter never gives up before 100 iterations, whatever
     // ITL1, ITL2 or ITL4 say (those still steer GMIN and source stepping).
     let max_iter = max_iter.max(100);
     let first_mode = std::mem::replace(&mut sw.first, FirstMode::Float);
     let has_nodeset = !c.nodesets.is_empty();
-    let initf = matches!(integ, Integration::Dc)
-        && first_mode == FirstMode::Init
-        && (has_nodeset || c.devices.iter().any(|d| d.off));
+    let initf = matches!(integ, Integration::Dc) && first_mode == FirstMode::Init;
     let mut phase = if initf { Phase::Jct } else { Phase::Float };
     // One more iteration after leaving MODEINITFIX when there are
     // nodesets (ngspice's `ipass`).
@@ -288,6 +356,7 @@ fn newton_counted(
     }
     let nodes = c.num_nodes() - 1;
     let mut last: Vec<Option<[f64; MAX_TERMINALS]>> = vec![None; c.devices.len()];
+    let mut loads = vec![[0.0; MAX_TERMINALS]; c.devices.len()];
     // Starting from a real previous solution there is nothing to initialise.
     let reference = match integ {
         Integration::Tran { prev, .. } => Some(prev),
@@ -297,6 +366,13 @@ fn newton_counted(
     if let Some(r) = reference {
         for (l, d) in last.iter_mut().zip(&c.devices) {
             *l = Some(terminal_voltages(d, r));
+        }
+    }
+    if let Integration::Tran { hist, .. } = integ {
+        for ((l, d), h) in last.iter_mut().zip(&c.devices).zip(hist) {
+            if keeps_last_load(d) {
+                *l = Some(h.v);
+            }
         }
     }
     let branch = Layout::new(c, &[]).branch;
@@ -322,12 +398,26 @@ fn newton_counted(
         };
         limited_any |= crate::devices::switch::stamp_newton(c, &branch, x_sw, sw, mode, &mut m);
         for (k, d) in c.devices.iter().enumerate() {
+            // ngspice's MODEINITPRED: MOSFETs extrapolate their own last
+            // two voltages, which are not exactly those of the solution.
+            let v = match integ {
+                Integration::Tran { hist, xfact, .. } if iter == 0 && keeps_last_load(d) => {
+                    let h = &hist[k];
+                    let mut v = h.v;
+                    for (v, p) in v.iter_mut().zip(h.v_prev) {
+                        *v = (1.0 + xfact) * *v - xfact * p;
+                    }
+                    v
+                }
+                _ => terminal_voltages(d, x),
+            };
             let (vl, limited) = if d.off && phase != Phase::Float {
                 ([0.0; MAX_TERMINALS], false)
             } else {
-                d.limit(terminal_voltages(d, x), last[k])
+                d.limit(v, last[k])
             };
             last[k] = Some(vl);
+            loads[k] = vl;
             limited_any |= limited;
             let mut e = d.eval(&vl);
             if let (
@@ -350,6 +440,8 @@ fn newton_counted(
                 step,
                 hist,
                 ih,
+                slot_ih,
+                first,
                 xfact,
                 ..
             } = integ
@@ -357,25 +449,36 @@ fn newton_counted(
                 let alpha = step.ag[0];
                 let h = &hist[k];
                 let mut q = total_charge(&e, &vl, h);
-                if iter == 0
-                    && matches!(
-                        d.kind,
-                        crate::devices::DeviceKind::Mosfet(_)
-                            | crate::devices::DeviceKind::Vdmos(_)
-                    )
-                {
-                    // MODEINITPRED: the Meyer charges are extrapolated,
-                    // not integrated from the capacitances.
-                    for (t, qt) in q.iter_mut().enumerate() {
-                        *qt = e.q[t] + (1.0 + xfact) * h.qm[t] - xfact * h.qm_prev[t];
+                let mut cap = avg_meyer(&e, h);
+                for (row, dev) in cap.iter_mut().zip(e.c) {
+                    for (a, b) in row.iter_mut().zip(dev) {
+                        *a += b;
+                    }
+                }
+                if iter == 0 && has_meyer(d) {
+                    let (now, _) = slot_charges(d, &e, &vl, Some(h));
+                    for (s, slot) in d.lte_slots().iter().enumerate() {
+                        let Some((a, b)) = *slot else { continue };
+                        // MODEINITPRED: the gate charges are extrapolated,
+                        // not integrated from the capacitances.
+                        let pred = (1.0 + xfact) * h.qlte[s] - xfact * h.qlte_prev[s];
+                        q[a] += pred - now[s];
+                        q[b] -= pred - now[s];
+                        if first && keeps_last_load(d) {
+                            // MODEINITTRAN: no gate capacitances yet.
+                            let current = alpha * pred + slot_ih[k][s];
+                            i[a] -= current;
+                            i[b] += current;
+                            let c_ab = cap[a][b];
+                            cap_between(&mut cap, a, b, c_ab);
+                        }
                     }
                 }
                 let ic = cap_currents(&q, step, &ih[k]);
-                let meyer = avg_meyer(&e, &hist[k]);
                 for t in 0..MAX_TERMINALS {
                     i[t] += ic[t];
                     for u in 0..MAX_TERMINALS {
-                        g[t][u] += alpha * (e.c[t][u] + meyer[t][u]);
+                        g[t][u] += alpha * cap[t][u];
                     }
                 }
             }
@@ -413,27 +516,22 @@ fn newton_counted(
             return Err(NrFailure::NoConvergence);
         }
         let opt = &c.options;
-        let converged = x_new.iter().zip(x.iter()).enumerate().all(|(k, (&n, &o))| {
-            let tol = if k < nodes { opt.vntol } else { opt.abstol };
-            (n - o).abs() <= opt.reltol * n.abs().max(o.abs()) + tol
-        });
-        // A two-cycle (the iterate returns to where it was two iterations
-        // ago, as Meyer capacitances can make it at the saturation edge,
-        // whatever the step): take the midpoint. This only acts after
-        // ngspice's usual iteration counts, where ngspice converges or
-        // fails by a hair's breadth on the same kind of cycle.
+        let close = |a: &[f64], b: &[f64], tol: f64| {
+            let mut pairs = a.iter().zip(b);
+            pairs.all(|(&a, &b)| (a - b).abs() <= opt.reltol * a.abs().max(b.abs()) + tol)
+        };
+        let converged = close(&x_new[..nodes], &x[..nodes], opt.vntol)
+            && close(&x_new[nodes..], &x[nodes..], opt.abstol);
+        // With tight tolerances the round-off of the node voltages alone can
+        // make a branch current alternate between two values for ever: take
+        // the midpoint. Cycles in which a voltage moves are left to fail, as
+        // in ngspice: at a jump of the Meyer capacitances the midpoint is
+        // not a solution, and the shorter step ngspice goes on with decides
+        // which solution the circuit follows.
         let mut x_new = x_new;
-        if iter >= 20 && !converged {
+        if iter >= 20 && !converged && same_to_round_off(&x_new[..nodes], &x[..nodes]) {
             if let Some(older) = &two_back {
-                let same = x_new
-                    .iter()
-                    .zip(older.iter())
-                    .enumerate()
-                    .all(|(k, (&n, &o))| {
-                        let tol = if k < nodes { opt.vntol } else { opt.abstol };
-                        (n - o).abs() <= opt.reltol * n.abs().max(o.abs()) + tol
-                    });
-                if same {
+                if close(&x_new[nodes..], &older[nodes..], opt.abstol) {
                     for (n, o) in x_new.iter_mut().zip(x.iter()) {
                         *n = 0.5 * (*n + o);
                     }
@@ -445,7 +543,7 @@ fn newton_counted(
         match phase {
             Phase::Jct => phase = Phase::Fix,
             Phase::Fix => {
-                if !limited_any {
+                if converged && !limited_any {
                     phase = Phase::Float;
                 }
                 ipass = has_nodeset;
@@ -456,7 +554,7 @@ fn newton_counted(
                         ipass = false;
                         continue;
                     }
-                    return Ok(());
+                    return Ok(loads);
                 }
                 ipass = false;
             }
@@ -484,10 +582,13 @@ pub fn solve_dc(
     x0: Vec<f64>,
     sw: &mut SwitchStates,
 ) -> Result<Vec<f64>, NrFailure> {
-    solve_dc_last(c, a, b, x0, sw).map_err(|(e, _)| e)
+    solve_dc_last(c, a, b, x0, sw)
+        .map(|(x, _)| x)
+        .map_err(|(e, _)| e)
 }
 
-/// [`solve_dc`], returning on failure also the last iterate of source
+/// [`solve_dc`], returning also the voltages the devices were last evaluated
+/// at, from which a transient starts, or on failure the last iterate of source
 /// stepping (with `sw` in its switch states), from which ngspice starts
 /// its transient operating point.
 pub fn solve_dc_last(
@@ -496,7 +597,7 @@ pub fn solve_dc_last(
     b: &[f64],
     x0: Vec<f64>,
     sw: &mut SwitchStates,
-) -> Result<Vec<f64>, (NrFailure, Vec<f64>)> {
+) -> Result<(Vec<f64>, Loads), (NrFailure, Vec<f64>)> {
     let first_mode = sw.first;
     let first = match newton(
         c,
@@ -508,12 +609,12 @@ pub fn solve_dc_last(
         c.options.itl1.unwrap_or(DC_MAX_ITER),
         sw,
     ) {
-        Ok(x) => return Ok(x),
+        Ok(found) => return Ok(found),
         Err(e) => e,
     };
     let start = sw.clone();
-    if let Some(x) = dynamic_gmin(c, a, b, sw, first_mode) {
-        return Ok(x);
+    if let Some(found) = dynamic_gmin(c, a, b, sw, first_mode) {
+        return Ok(found);
     }
     *sw = start;
     gillespie_src(c, a, b, sw, first_mode).map_err(|x| (first, x))
@@ -527,7 +628,7 @@ fn dynamic_gmin(
     b: &[f64],
     sw: &mut SwitchStates,
     first_mode: FirstMode,
-) -> Option<Vec<f64>> {
+) -> Option<(Vec<f64>, Loads)> {
     const GMIN_FACTOR: f64 = 10.0;
     let gtarget = c.options.gmin;
     let itl2 = c.options.itl2;
@@ -553,7 +654,7 @@ fn dynamic_gmin(
             &mut iters,
             1.0,
         ) {
-            Ok(()) => {
+            Ok(_) => {
                 x = xt;
                 sw.first = FirstMode::Float;
                 if diag <= gtarget {
@@ -606,7 +707,7 @@ fn gillespie_src(
     b: &[f64],
     sw: &mut SwitchStates,
     first_mode: FirstMode,
-) -> Result<Vec<f64>, Vec<f64>> {
+) -> Result<(Vec<f64>, Loads), Vec<f64>> {
     let itl2 = c.options.itl2;
     let scaled = |f: f64| -> Vec<f64> { b.iter().map(|v| v * f).collect() };
     let mut x = vec![0.0; b.len()];
@@ -614,7 +715,7 @@ fn gillespie_src(
     // All sources at zero, with a GMIN ladder if that alone fails.
     let zero = scaled(0.0);
     let mut ok = match newton_scaled(c, a, &zero, x.clone(), Integration::Dc, 0.0, itl2, sw, 0.0) {
-        Ok(xn) => {
+        Ok((xn, _)) => {
             x = xn;
             true
         }
@@ -624,7 +725,7 @@ fn gillespie_src(
         let mut diag = c.options.gmin * 1e10;
         for _ in 0..=10 {
             match newton_scaled(c, a, &zero, x.clone(), Integration::Dc, diag, itl2, sw, 0.0) {
-                Ok(xn) => {
+                Ok((xn, _)) => {
                     x = xn;
                     ok = true;
                 }
@@ -641,6 +742,7 @@ fn gillespie_src(
         return Err(x);
     }
     let mut conv_fact = 0.0;
+    let mut loads = Loads::new();
     let mut raise = 0.001;
     let mut old_x = x.clone();
     let mut old_sw = sw.clone();
@@ -661,7 +763,8 @@ fn gillespie_src(
         );
         sw.first = FirstMode::Float;
         match res {
-            Ok(()) => {
+            Ok(l) => {
+                loads = l;
                 conv_fact = src_fact;
                 old_x.clone_from(&x);
                 old_sw = sw.clone();
@@ -693,7 +796,7 @@ fn gillespie_src(
     // As in ngspice, a failure leaves the last iterate (not the last
     // converged point) for the transient operating point.
     if conv_fact == 1.0 {
-        Ok(x)
+        Ok((x, loads))
     } else {
         Err(x)
     }

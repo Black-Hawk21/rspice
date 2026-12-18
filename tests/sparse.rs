@@ -51,9 +51,10 @@ fn compare(name: &str, c: &Circuit) -> Vec<String> {
             // A sensitivity is a finite difference over a 1e-6 relative
             // step, and `.disto` takes second differences of device
             // Jacobians over 2e-5 V: both magnify the solvers' round-off in
-            // the operating point.
+            // the operating point (1e-13 V is 0.7% of the sensitivity to
+            // RD in `sens_dc_mos_levels`).
             let tol = if ks.name() == "sens" || ks.name().starts_with("disto") {
-                1e-2
+                2e-2
             } else {
                 REL_TOL
             };

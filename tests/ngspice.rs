@@ -652,3 +652,87 @@ fn converged_switching_decks_match_ngspice_closely() {
         }
     }
 }
+
+/// Several MOSFETs on nodes without any capacitance but their own Meyer
+/// capacitances. Those jump at the edges of the operating regions, so a time
+/// point can have more than one solution, and which one Newton finds depends
+/// on every detail of the iteration and of the state carried over from the
+/// point before: rspice must take ngspice's steps and stay within its Newton
+/// tolerance. (Complementary pairs without any load capacitance are not
+/// tested: ngspice 42 gives up on most of them, "Timestep too small".)
+#[test]
+fn shared_meyer_drains_match_ngspice() {
+    if !ngspice_available() {
+        if std::env::var("RSPICE_REQUIRE_NGSPICE").as_deref() == Ok("1") {
+            panic!("ngspice not found but RSPICE_REQUIRE_NGSPICE=1");
+        }
+        eprintln!("ngspice not installed; skipping comparison");
+        return;
+    }
+    let circuits = [
+        (
+            "parallel",
+            "RD vdd out 20k\nM1 out in 0 0 n W=5u L=2u\nM2 out in 0 0 n W=5u L=2u\n",
+        ),
+        (
+            "nor",
+            "RD vdd out 20k\nM1 out in 0 0 n W=5u L=2u\nM2 out in2 0 0 n W=10u L=2u\n",
+        ),
+        (
+            "diode-load",
+            "M1 out in 0 0 n W=5u L=2u\nM2 out out vdd vdd p W=3u L=2u\n",
+        ),
+        (
+            "follower-load",
+            "M1 out in 0 0 n W=5u L=2u\nM2 vdd vdd out 0 n W=3u L=2u\n",
+        ),
+        (
+            "cascode",
+            "RD vdd out 20k\nVC c 0 2\nM1 out c x 0 n W=5u L=2u\nM2 x in 0 0 n W=5u L=2u\n",
+        ),
+        (
+            "pair",
+            "RD1 vdd out 20k\nRD2 vdd o2 20k\nVC c 0 1.65\nM1 out in s 0 n W=5u L=2u\n\
+             M2 o2 c s 0 n W=5u L=2u\nI1 s 0 100u\n",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for level in [1, 2, 3, 6, 9] {
+        for (name, circuit) in circuits {
+            for options in ["", ".options method=gear\n", ".options xmu=0.3\n"] {
+                let what = format!("{name} level {level} {}", options.trim());
+                let deck = format!(
+                    "{what}\n\
+                     .model n nmos(level={level} vto=0.7 kp=50u gamma=0.5 nsub=2e16 tox=20n)\n\
+                     .model p pmos(level={level} vto=-0.8 kp=20u gamma=0.5 nsub=2e16 tox=20n)\n\
+                     VDD vdd 0 3.3\n\
+                     VIN in 0 PULSE(0 3.3 1n 0.5n 0.5n 5n 12n)\n\
+                     VB in2 0 PULSE(0 1.8 1.3n 0.5n 0.5n 4n 12n)\n\
+                     {circuit}{options}.tran 0.02n 12n 0 0.02n\n.end\n"
+                );
+                let ours = run(&rspice::netlist::parse(&deck).unwrap())
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                let work = std::env::temp_dir().join(format!(
+                    "rspice-ngspice-{}-shared-drain",
+                    std::process::id()
+                ));
+                std::fs::create_dir_all(&work).unwrap();
+                let (time, theirs) = run_ngspice(&deck, &["v(out)".to_string()], &work);
+                let _ = std::fs::remove_dir_all(&work);
+                let worst = time
+                    .iter()
+                    .zip(&theirs[0])
+                    .map(|(&t, v)| (ours.at("v(out)", t).unwrap() - v).abs())
+                    .fold(0.0, f64::max);
+                if ours.time.len() != time.len() || worst > 5e-3 {
+                    failures.push(format!(
+                        "{what}: {} points, ngspice {}, up to {worst:.2e} V off",
+                        ours.time.len(),
+                        time.len()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}

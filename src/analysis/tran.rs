@@ -19,7 +19,7 @@
 //! TSTEP grid with `.options interp`.
 
 use super::mna::{Formula, History, Layout, Step, MAX_ORDER};
-use super::newton::{self, ChargeHistory, Integration};
+use super::newton::{self, ChargeHistory, Integration, Loads};
 use super::tline;
 use super::{SimError, Waveforms};
 use crate::circuit::{Circuit, ElementKind, Method, SimOptions, TimeScale, TranSpec, Waveform};
@@ -36,42 +36,73 @@ pub fn operating_point(
     ts: TimeScale,
     pins: &[(usize, f64)],
 ) -> Result<(Layout, Vec<f64>), SimError> {
-    operating_point_with_switches(c, t, ts, pins).map(|(l, x, _)| (l, x))
+    full_operating_point(c, t, ts, pins).map(|op| (op.layout, op.x))
 }
 
-/// [`operating_point`], also returning the switch states it settled in.
-pub fn operating_point_with_switches(
+/// An operating point with what a transient starting from it needs.
+struct OpPoint {
+    layout: Layout,
+    x: Vec<f64>,
+    /// The switch states it settled in.
+    sw: SwitchStates,
+    /// The voltages the devices were last evaluated at (`None` for a linear
+    /// circuit).
+    loads: Option<Loads>,
+}
+
+/// [`operating_point`] with the device and switch states.
+fn full_operating_point(
     c: &Circuit,
     t: f64,
     ts: TimeScale,
     pins: &[(usize, f64)],
-) -> Result<(Layout, Vec<f64>, SwitchStates), SimError> {
+) -> Result<OpPoint, SimError> {
     let layout = Layout::new(c, pins);
     let m = layout.matrix(c, None);
     let b = layout.rhs(c, t, ts, None, &[]);
     let mut sw = SwitchStates::new(c);
     if c.is_nonlinear() {
-        let x = match newton::solve_dc_last(c, &m, &b, vec![0.0; layout.size], &mut sw) {
-            Ok(x) => x,
+        let (x, loads) = match newton::solve_dc_last(c, &m, &b, vec![0.0; layout.size], &mut sw) {
+            Ok(found) => found,
             Err((e, last)) if pins.is_empty() => {
                 sw.commit();
-                let (x, sw) = transient_op(c, &layout, t, last, sw)
+                let (x, sw, loads) = transient_op(c, &layout, t, last, sw)
                     .map_err(|_| nr_error(&layout, c, e, t, None))?;
-                return Ok((layout, x, sw));
+                return Ok(OpPoint {
+                    layout,
+                    x,
+                    sw,
+                    loads: Some(loads),
+                });
             }
             Err((e, _)) => return Err(nr_error(&layout, c, e, t, None)),
         };
         sw.commit();
-        return Ok((layout, x, sw));
+        return Ok(OpPoint {
+            layout,
+            x,
+            sw,
+            loads: Some(loads),
+        });
     }
     match factor(&layout, c, &m, t) {
-        Ok(lu) => Ok((layout, lu.solve(&b), sw)),
+        Ok(lu) => Ok(OpPoint {
+            x: lu.solve(&b),
+            layout,
+            sw,
+            loads: None,
+        }),
         // A node with no DC path (only capacitors, current sources):
         // ngspice still finds an operating point with its transient op.
         Err(e) if pins.is_empty() => {
             let zero = vec![0.0; layout.size];
-            let (x, sw) = transient_op(c, &layout, t, zero, sw).map_err(|_| e)?;
-            Ok((layout, x, sw))
+            let (x, sw, _) = transient_op(c, &layout, t, zero, sw).map_err(|_| e)?;
+            Ok(OpPoint {
+                layout,
+                x,
+                sw,
+                loads: None,
+            })
         }
         Err(e) => Err(e),
     }
@@ -87,7 +118,7 @@ pub(super) fn transient_op(
     t: f64,
     x: Vec<f64>,
     sw: SwitchStates,
-) -> Result<(Vec<f64>, SwitchStates), SimError> {
+) -> Result<(Vec<f64>, SwitchStates, Loads), SimError> {
     const OP_STEP: f64 = 100e-9;
     const OP_FINAL: f64 = 10e-6;
     let hist = element_history(c, layout, &x);
@@ -100,7 +131,8 @@ pub(super) fn transient_op(
         source_time: Some(t),
         uic: false,
     };
-    march(c, layout, &run, x, &hist, sw, None).map(|(x, sw, _)| (x, sw))
+    march(c, layout, &run, (x, None), &hist, sw, None)
+        .map(|(x, sw, _, dev)| (x, sw, dev.iter().map(|h| h.v).collect()))
 }
 
 /// Capacitor voltages and inductor currents read from a solution.
@@ -361,6 +393,20 @@ impl StateMap {
         self.elem.iter().map(|k| k.map_or(0.0, |k| ih[k])).collect()
     }
 
+    /// History terms of every device's truncation-error charges.
+    fn slot_terms(&self, c: &Circuit, lte_ih: &[f64]) -> Vec<[f64; MAX_TERMINALS]> {
+        c.devices
+            .iter()
+            .zip(&self.lte_dev)
+            .map(|(d, &base)| {
+                let n = d.lte_slots().len();
+                let mut a = [0.0; MAX_TERMINALS];
+                a[..n].copy_from_slice(&lte_ih[base..base + n]);
+                a
+            })
+            .collect()
+    }
+
     /// History terms of every device terminal.
     fn device_terms(&self, c: &Circuit, ih: &[f64]) -> Vec<[f64; MAX_TERMINALS]> {
         c.devices
@@ -534,6 +580,7 @@ pub fn transient_with_stats(c: &Circuit) -> Result<(Waveforms, TranStats), SimEr
     let layout = Layout::new(c, &[]);
     let mut hist = vec![History::default(); c.elements.len()];
     let mut sw = SwitchStates::new(c);
+    let mut loads = None;
     let x = if spec.uic {
         let mut x = vec![0.0; layout.size];
         for &(node, v) in &c.initial_conditions {
@@ -559,12 +606,12 @@ pub fn transient_with_stats(c: &Circuit) -> Result<(Waveforms, TranStats), SimEr
         // voltages and inductor currents when that is solvable.
         consistent_uic_point(c, &layout, &hist, ts).unwrap_or(x)
     } else {
-        let (op_layout, xop, op_sw) =
-            operating_point_with_switches(c, 0.0, ts, &c.initial_conditions)?;
-        sw = op_sw;
+        let op = full_operating_point(c, 0.0, ts, &c.initial_conditions)?;
+        sw = op.sw;
+        loads = op.loads;
         // Drop the extra .ic pin unknowns; the rest share the same layout.
-        let x: Vec<f64> = xop[..layout.size].to_vec();
-        debug_assert_eq!(op_layout.size, layout.size + c.initial_conditions.len());
+        let x: Vec<f64> = op.x[..layout.size].to_vec();
+        debug_assert_eq!(op.layout.size, layout.size + c.initial_conditions.len());
         hist = element_history(c, &layout, &x);
         x
     };
@@ -583,7 +630,7 @@ pub fn transient_with_stats(c: &Circuit) -> Result<(Waveforms, TranStats), SimEr
         source_time: None,
         uic: spec.uic,
     };
-    let (_, _, stats) = march(c, &layout, &run, x, &hist, sw, Some(&mut out))?;
+    let (_, _, stats, _) = march(c, &layout, &run, (x, loads), &hist, sw, Some(&mut out))?;
     let w = out.finish();
     let w = if keep_all { interpolate(&w, spec) } else { w };
     Ok((w, stats))
@@ -606,18 +653,20 @@ struct March {
     source_time: Option<f64>,
 }
 
-/// Integrate from t = 0 (solution `x`, capacitor/inductor states `hist`,
+/// Integrate from t = 0 (solution `x` with the voltages the devices were last
+/// evaluated at, if known, capacitor/inductor states `hist`,
 /// switch states `sw`) to `run.tstop`, recording accepted points into
-/// `out`. Returns the final solution, switch states and step statistics.
+/// `out`. Returns the final solution, switch states, step statistics and
+/// device states.
 fn march(
     c: &Circuit,
     layout: &Layout,
     run: &March,
-    mut x: Vec<f64>,
+    (mut x, loads): (Vec<f64>, Option<Loads>),
     hist: &[History],
     mut sw: SwitchStates,
     mut out: Option<&mut Output>,
-) -> Result<(Vec<f64>, SwitchStates, TranStats), SimError> {
+) -> Result<(Vec<f64>, SwitchStates, TranStats, Vec<ChargeHistory>), SimError> {
     let opt = c.options;
     let ts = TimeScale {
         tstep: run.tstep,
@@ -638,7 +687,8 @@ fn march(
         Method::BackwardEuler => (Formula::Gear, 1),
     };
     let nonlinear = c.is_nonlinear();
-    let mut dev_hist: Vec<ChargeHistory> = newton::charge_history(c, &x, Integration::Dc);
+    let mut dev_hist: Vec<ChargeHistory> =
+        newton::charge_history(c, &x, loads.as_ref(), Integration::Dc);
     // Solution at the accepted point before `x` (a copy at the start).
     let mut x_prev = x.clone();
     let mut matrices: HashMap<u64, Matrix> = HashMap::new();
@@ -695,6 +745,11 @@ fn march(
         let step = Step::new(formula, order, &deltas, opt.xmu);
         let ih: Vec<f64> = past.iter().map(|p| step.history(&p.q, p.last_i)).collect();
         let dev_ih = map.device_terms(c, &ih);
+        let lte_ih: Vec<f64> = lte_past
+            .iter()
+            .map(|p| step.history(&p.q, p.last_i))
+            .collect();
+        let slot_ih = map.slot_terms(c, &lte_ih);
         let key = step.ag[0].to_bits();
         let mut terms = map.element_terms(&ih);
         tline::inputs(&lines, t_new, &mut terms);
@@ -718,6 +773,8 @@ fn march(
         };
         let b = layout.rhs(c, t_src, ts, Some(step), &terms);
 
+        // Voltages the devices were last evaluated at.
+        let mut loads = Vec::new();
         let x_new = if nonlinear {
             if matrices.len() > 32 {
                 matrices.clear();
@@ -736,6 +793,8 @@ fn march(
                 step,
                 hist: &dev_hist,
                 ih: &dev_ih,
+                slot_ih: &slot_ih,
+                first,
                 prev: &x,
                 time: t_src,
                 xfact: delta / deltas[1],
@@ -750,16 +809,13 @@ fn march(
                 .collect();
             sw.first = FirstMode::Pred;
             match newton::newton(c, m, &b, guess, integ, 0.0, opt.itl4, &mut sw) {
-                Ok(xn) => xn,
-                Err(newton::NrFailure::Singular(col)) => {
-                    return Err(nr_error(
-                        layout,
-                        c,
-                        newton::NrFailure::Singular(col),
-                        t_new,
-                        Some(delta),
-                    ));
+                Ok((xn, l)) => {
+                    loads = l;
+                    xn
                 }
+                // Also when the matrix became singular: with the devices at
+                // some stray iterate that says nothing about the circuit,
+                // and ngspice retries with a shorter step too.
                 Err(e) => {
                     stats.rejected_newton += 1;
                     order = 1;
@@ -786,10 +842,13 @@ fn march(
             newton::charge_history(
                 c,
                 &x_new,
+                Some(&loads),
                 Integration::Tran {
                     step,
                     hist: &dev_hist,
                     ih: &dev_ih,
+                    slot_ih: &slot_ih,
+                    first,
                     prev: &x,
                     time: t_src,
                     xfact: delta / deltas[1],
@@ -799,10 +858,6 @@ fn march(
             Vec::new()
         };
         let new_states = map.after_step(c, layout, &x_new, step, &ih, &new_dev);
-        let lte_ih: Vec<f64> = lte_past
-            .iter()
-            .map(|p| step.history(&p.q, p.last_i))
-            .collect();
         let lte_new = map.lte_states(c, &new_states, &new_dev, Some((step, &lte_ih)));
 
         // Truncation error check (skipped for the very first step, whose
@@ -942,7 +997,7 @@ fn march(
             }
         }
     }
-    Ok((x, sw, stats))
+    Ok((x, sw, stats, dev_hist))
 }
 
 /// Step to retry with after a rejection: `proposed`, or the minimum step
