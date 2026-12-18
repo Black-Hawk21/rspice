@@ -1931,7 +1931,8 @@ impl Bsim3 {
                     vbs = vb;
                     l = lj;
                 } else {
-                    let (vbd, lj) = pnjlim(vbs - vds, bs_o - ds_o, VT, vcrit);
+                    let vbd = internal(new).2 - internal(new).1;
+                    let (vbd, lj) = pnjlim(vbd, bs_o - ds_o, VT, vcrit);
                     vbs = vbd + vds;
                     l = lj;
                 }

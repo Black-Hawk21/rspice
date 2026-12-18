@@ -741,12 +741,11 @@ fn march(
     let ltra_control = ltra.lte_control(c);
     let (formula, max_order) = match c.method {
         Method::Trapezoidal => (Formula::Trapezoidal, opt.maxord.clamp(1, 2)),
-        // Meyer capacitances jump, so orders above ngspice's second gain
-        // nothing (same steps and errors on random switching circuits) and
-        // only lead to other time points than ngspice's.
-        Method::Gear if c.devices.iter().any(newton::has_meyer) => {
-            (Formula::Gear, opt.maxord.clamp(1, 2))
-        }
+        // With devices, orders above ngspice's second gain no accuracy
+        // (Meyer capacitances jump, and charges are those of the last
+        // evaluation, only as exact as RELTOL) and only lead to other time
+        // points than ngspice's.
+        Method::Gear if !c.devices.is_empty() => (Formula::Gear, opt.maxord.clamp(1, 2)),
         Method::Gear => (Formula::Gear, opt.maxord.clamp(1, MAX_ORDER)),
         Method::BackwardEuler => (Formula::Gear, 1),
     };
@@ -755,8 +754,6 @@ fn march(
         newton::charge_history(c, &x, start.as_ref(), Integration::Dc);
     // Where the circuit was last evaluated, in an accepted step or not.
     let mut loads = start.unwrap_or_default();
-    // Solution at the accepted point before `x` (a copy at the start).
-    let mut x_prev = x.clone();
     let mut matrices: HashMap<u64, Matrix> = HashMap::new();
     let mut cache: HashMap<u64, Lu> = HashMap::new();
 
@@ -863,14 +860,14 @@ fn march(
                 time: t_src,
                 xfact: delta / deltas[1],
             };
-            // Start from the linear extrapolation of the last two points
-            // (ngspice's DEVpred).
-            let ratio = delta / deltas[1];
-            let guess: Vec<f64> = x
-                .iter()
-                .zip(&x_prev)
-                .map(|(&a, &b)| (1.0 + ratio) * a - ratio * b)
-                .collect();
+            // Switches and behavioural sources start from where the circuit
+            // was last evaluated (`CKTrhsOld`), also when that step was
+            // rejected; the devices extrapolate their own voltages.
+            let guess = if loads.x.is_empty() {
+                x.clone()
+            } else {
+                loads.x.clone()
+            };
             sw.first = FirstMode::Pred;
             match newton::newton(c, m, &b, guess, integ, 0.0, opt.itl4, &mut sw, &mut loads) {
                 Ok(xn) => xn,
@@ -1038,7 +1035,7 @@ fn march(
             p.accept(t_new, ts, min_break, &mut bps);
         }
         deltas.copy_within(0..MAX_ORDER, 1);
-        x_prev = std::mem::replace(&mut x, x_new);
+        x = x_new;
         dev_hist = new_dev;
         sw.commit();
         t = t_new;

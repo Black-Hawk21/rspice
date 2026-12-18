@@ -408,10 +408,9 @@ fn ac_frequencies_match_ngspice() {
 }
 
 /// With TMAX = TSTOP only the truncation error of the device charges limits
-/// the step. rspice integrates Meyer gate capacitances and BJT charges a
-/// little differently from ngspice, so the counts are compared loosely; the
-/// waveforms themselves are not compared point by point because both
-/// simulators are only accurate to a few percent at such coarse steps.
+/// the step. Over whole pulses the counts are compared loosely: the last bit
+/// of the time of a pulse corner can decide ngspice's next step. The
+/// `coarse_..._match_ngspice` tests below compare single edges exactly.
 #[test]
 fn coarse_nonlinear_step_counts_match_ngspice() {
     if !ngspice_available() {
@@ -600,10 +599,10 @@ fn tran_examples_with_high_order_gear_match_ngspice() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
-/// Switching decks with BJTs and diodes differ from ngspice by a few tenths
-/// of a percent at the default RELTOL only because ngspice keeps the charges
-/// of its second-to-last Newton iterate. With tight Newton tolerances (and
-/// TRTOL raised to keep the same steps) they must agree closely.
+/// What is left between switching decks with BJTs and diodes and ngspice is
+/// that ngspice prints its second-to-last Newton iterate. With tight Newton
+/// tolerances (and TRTOL raised to keep the same steps) the two must agree
+/// closely.
 #[test]
 fn converged_switching_decks_match_ngspice_closely() {
     if !ngspice_available() {
@@ -805,6 +804,133 @@ fn coarse_meyer_steps_match_ngspice() {
                     if ours.time.len() != time.len() || worst > 0.01 {
                         failures.push(format!(
                             "{what}: {} points, ngspice {}, up to {worst:.2e} V off",
+                            ours.time.len(),
+                            time.len()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// The same for the other devices: each keeps its charges and voltages from
+/// its last evaluation, which with coarse steps decides the time points.
+#[test]
+fn coarse_steps_of_other_devices_match_ngspice() {
+    if !ngspice_available() {
+        if std::env::var("RSPICE_REQUIRE_NGSPICE").as_deref() == Ok("1") {
+            panic!("ngspice not found but RSPICE_REQUIRE_NGSPICE=1");
+        }
+        eprintln!("ngspice not installed; skipping comparison");
+        return;
+    }
+    let decks = [
+        (
+            "diode",
+            (-3.0, 5.0),
+            ".model d d(is=1e-14 rs=5 cjo=4p tt=10n)\n\
+             RS in a 500\nD1 a out d\nRL out 0 1k\nCL out 0 5p\n",
+        ),
+        (
+            "zener",
+            (-5.0, 10.0),
+            ".model d d(is=1e-13 rs=5 cjo=20p tt=10n bv=4 ibv=1m nbv=2)\n\
+             RS in out 500\nD1 0 out d\nCL out 0 10p\n",
+        ),
+        (
+            "reverse recovery",
+            (-5.0, 10.0),
+            ".model d d(is=1e-12 rs=0.1 cjo=5p tt=50n)\n\
+             RS in a 20\nL1 a b 100n\nD1 b out d\nRL out 0 50\n",
+        ),
+        (
+            "bjt",
+            (0.0, 5.0),
+            ".model q npn(is=1e-16 bf=120 br=3 vaf=60 ikf=10m ise=1e-15 tf=0.3n tr=5n \
+             cje=0.6p cjc=0.8p xcjc=0.5 cjs=1.2p rb=200 rbm=20 rc=15 re=2 xtf=2 vtf=3 \
+             itf=10m ptf=25)\n\
+             VCC vcc 0 5\nRB in b 2k\nRC vcc out 1k\nQ1 out b 0 q\nCL out 0 2p\n",
+        ),
+        (
+            "vbic",
+            (0.0, 5.0),
+            ".model q npn(level=4 is=1e-16 ibei=1e-18 iben=5e-15 ibci=2e-17 ibcn=5e-15 \
+             cje=1p cjc=0.5p tf=20p tr=5n rcx=10 rci=0 rbx=10 rbi=40 re=2 rs=20 rbp=40 \
+             vef=10 ver=4 ikf=20m isp=1e-15 cjep=0.1p cjcp=0.4p)\n\
+             VCC vcc 0 5\nRB in b 1k\nQ1 vcc b out q\nRE out 0 1k\nCL out 0 5p\n",
+        ),
+        (
+            "jfet",
+            (-4.0, 0.0),
+            ".model j njf(vto=-2 beta=1m lambda=0.02 rd=20 rs=20 cgs=2p cgd=1p is=1e-14)\n\
+             VDD vdd 0 10\nRG in g 1k\nRD vdd out 2k\nJ1 out g 0 j\nCL out 0 1p\n",
+        ),
+        (
+            "vdmos",
+            (0.0, 10.0),
+            ".model m vdmos(vto=3 kp=10 rg=2 rd=30m rs=10m rq=0.2 vq=3 cgdmax=1.5n \
+             cgdmin=50p a=0.6 cgs=1.2n cjo=0.8n is=2e-12 rb=20m lambda=0.01)\n\
+             VDD vdd 0 24\nRG in g 47\nM1 out g 0 m\nRD vdd out 4\nCL out 0 200p\n",
+        ),
+        (
+            "bsim3",
+            (0.0, 5.0),
+            ".model n nmos(level=8 version=3.3.0 tox=7e-9 vth0=0.5 u0=400 cgso=2e-10 \
+             cgdo=2e-10 cj=1e-3 cjsw=2e-10)\n\
+             VDD vdd 0 3.3\nVC c 0 2\nRG in g 5k\nRD vdd out 5k\n\
+             M1 out c x 0 n W=4u L=0.5u AD=2p AS=2p PD=6u PS=6u\n\
+             M2 x g 0 0 n W=4u L=0.5u AD=2p AS=2p PD=6u PS=6u\n",
+        ),
+        (
+            "behavioural source",
+            (0.0, 5.0),
+            ".model d d(is=1e-13 cjo=5p tt=5n)\n\
+             RS in a 1k\nCA a 0 10p\nB1 b 0 V=2*tanh(3*(v(a)-1.5))+v(a)*v(a)/5\n\
+             RB b out 100\nD1 out 0 d\nCL out 0 5p\n",
+        ),
+        (
+            "current switch",
+            (0.0, 5.0),
+            ".model cs csw(it=1m ih=0.3m ron=10 roff=1meg)\n\
+             VDD vdd 0 3\nR1 in a 1.5k\nCA a 0 5p\nVS a s 0\nRS s 0 500\n\
+             W1 vdd out VS cs ON\nRL out 0 1k\nCL out 0 10p\n",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, (low, high), circuit) in decks {
+        // One edge each way. After a whole pulse the comparison would be a
+        // matter of luck: whether the time of its last corner comes out one
+        // unit in the last place early or late decides ngspice's next step.
+        for (edge, from, to) in [("rising", low, high), ("falling", high, low)] {
+            for options in ["", "method=gear"] {
+                for tmax in ["2n", "20n", "1u"] {
+                    let what = format!("{name} {edge} {options} tmax={tmax}");
+                    let deck = format!(
+                        "{what}\n{circuit}VIN in 0 PULSE({from} {to} 50n 5n 5n 1u 2u)\n\
+                         .options reltol=1e-3 {options}\n.tran 2n 400n 0 {tmax}\n.end\n"
+                    );
+                    let ours = run(&rspice::netlist::parse(&deck).unwrap())
+                        .unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let work = std::env::temp_dir()
+                        .join(format!("rspice-ngspice-{}-coarse-dev", std::process::id()));
+                    std::fs::create_dir_all(&work).unwrap();
+                    let (time, theirs) = run_ngspice(&deck, &["v(out)".to_string()], &work);
+                    let _ = std::fs::remove_dir_all(&work);
+                    let (lo, hi) = theirs[0]
+                        .iter()
+                        .fold((f64::MAX, f64::MIN), |(l, h), &v| (l.min(v), h.max(v)));
+                    let worst = time
+                        .iter()
+                        .zip(&theirs[0])
+                        .map(|(&t, v)| (ours.at("v(out)", t).unwrap() - v).abs())
+                        .fold(0.0, f64::max)
+                        / (hi - lo);
+                    println!("{what}: {} points, {worst:.1e} of the swing", time.len());
+                    if ours.time.len() != time.len() || worst > 0.002 {
+                        failures.push(format!(
+                            "{what}: {} points, ngspice {}, up to {worst:.2e} of the swing off",
                             ours.time.len(),
                             time.len()
                         ));

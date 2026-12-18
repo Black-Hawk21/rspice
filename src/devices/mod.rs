@@ -270,8 +270,8 @@ impl Device {
         match &self.kind {
             // capCharge
             DeviceKind::Diode(_) => &[None],
-            // qbe, qbc
-            DeviceKind::Bjt(_) => &[None, None],
+            // qbe, qbc, qsub
+            DeviceKind::Bjt(_) => &[None, None, None],
             // qgs, qgd
             DeviceKind::Jfet(_) => &[None, None],
             // qgs, qgd, qgb (Meyer plus overlap); not the junctions
@@ -298,6 +298,38 @@ impl Device {
 
     pub fn terminals(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// The voltages a time step's first iteration starts from: the device's
+    /// own at the last two points, extrapolated by `xfact` (the ratio of the
+    /// steps). `present` are those of the last iterate of the solution, which
+    /// a BJT or VDMOS uses for the voltages ngspice does not extrapolate.
+    pub fn predict(
+        &self,
+        last: &[f64; MAX_TERMINALS],
+        before: &[f64; MAX_TERMINALS],
+        xfact: f64,
+        present: &[f64; MAX_TERMINALS],
+    ) -> [f64; MAX_TERMINALS] {
+        let mut v = *last;
+        for (v, p) in v.iter_mut().zip(before) {
+            *v = (1.0 + xfact) * *v - xfact * p;
+        }
+        match &self.kind {
+            DeviceKind::Bjt(b) => b.keep_unpredicted(&mut v, present),
+            DeviceKind::Vdmos(_) => vdmos::keep_unpredicted(&mut v, present),
+            _ => {}
+        }
+        v
+    }
+
+    /// [`Device::eval`] during a Newton iteration, at the voltages `v` left by
+    /// [`Device::limit`] of the `unlimited` ones.
+    pub fn eval_newton(&self, v: &[f64; MAX_TERMINALS], unlimited: &[f64; MAX_TERMINALS]) -> Eval {
+        match &self.kind {
+            DeviceKind::Vbic(q) => q.eval_newton(v, unlimited),
+            _ => self.eval(v),
+        }
     }
 
     /// Currents, charges and their derivatives at terminal voltages `v`.

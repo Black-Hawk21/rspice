@@ -271,7 +271,18 @@ impl Diode {
         let vnew = new[0] - new[1];
         let (vd, limited) = match old {
             None => (if vnew == 0.0 { vc } else { vnew }, vnew == 0.0),
-            Some(o) => pnjlim(vnew, o[0] - o[1], self.vte(), vc),
+            Some(o) => {
+                let vold = o[0] - o[1];
+                let nbv = self.model.nbv * self.vt;
+                match self.xbv {
+                    // In breakdown, the voltage beyond it.
+                    Some(bv) if vnew < (10.0 * nbv - bv).min(0.0) => {
+                        let (v, l) = pnjlim(-(vnew + bv), -(vold + bv), nbv, vc);
+                        (-(v + bv), l)
+                    }
+                    _ => pnjlim(vnew, vold, self.vte(), vc),
+                }
+            }
         };
         let mut out = new;
         out[0] = new[1] + vd;

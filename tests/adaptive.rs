@@ -279,10 +279,9 @@ fn gear_high_order_on_damped_rlc() {
 }
 
 #[test]
-fn gear_high_order_with_devices() {
-    // Diode rectifier, CMOS inverter and BSIM3 inverter with a loose TMAX: Gear up to 6 must
-    // be as close as Gear-2 to a fine-step reference (both are a few
-    // percent off at these steps, as ngspice is).
+fn gear_stays_at_second_order_with_devices() {
+    // In circuits with devices MAXORD above 2 changes nothing, as in ngspice:
+    // diode rectifier, CMOS inverter and BSIM3 inverter with a loose TMAX.
     let rect = "rect\nV1 in 0 SIN(0 5 1k)\nD1 in out dmod\nR1 out 0 1k\nC1 out 0 10u\n\
                 .model dmod D(IS=1e-14 CJO=2p TT=5n)\n";
     let inv = "inv\nVDD vdd 0 5\nVIN in 0 PULSE(0 5 1n 0.5n 0.5n 4n 10n)\n\
@@ -295,35 +294,16 @@ fn gear_high_order_with_devices() {
                 CL out 0 20f\n\
                 .model pbsim3 PMOS(LEVEL=49 VERSION=3.3 TOX=7.6n VTH0=-0.62 U0=130 CGSO=0.28n CGDO=0.28n CJ=1.1m)\n\
                 .model nbsim3 NMOS(LEVEL=49 VERSION=3.3 TOX=7.6n VTH0=0.52 U0=420 CGSO=0.25n CGDO=0.25n CJ=0.9m)\n";
-    // `raises`: whether the order is expected to go above 2 (the BSIM3
-    // inverter's edges come too often for the higher orders to pay off, and
-    // with Meyer capacitances it never does).
-    for (deck, coarse, fine, raises) in [
-        (rect, ".tran 10u 3m 0 0.5m", ".tran 10u 3m 0 1u", true),
-        (inv, ".tran 10p 30n 0 1n", ".tran 10p 30n 0 2p", false),
-        (bsim, ".tran 2p 12n 0 0.5n", ".tran 2p 12n 0 1p", false),
+    for (deck, tran) in [
+        (rect, ".tran 10u 3m 0 0.5m"),
+        (inv, ".tran 10p 30n 0 1n"),
+        (bsim, ".tran 2p 12n 0 0.5n"),
     ] {
-        let reference = sim(&format!("{deck}{fine}\n")).0;
-        let err = |m: usize| {
-            let (w, s) = sim(&format!(
-                "{deck}.options method=gear maxord={m}\n{coarse}\n"
-            ));
-            let e = w
-                .time
-                .iter()
-                .zip(w.signal("v(out)").unwrap())
-                .map(|(&t, &v)| (v - reference.at("v(out)", t).unwrap()).abs())
-                .fold(0.0, f64::max);
-            (e, s)
-        };
-        let (e2, s2) = err(2);
-        let (e6, s6) = err(6);
-        println!("{s2:?} {e2}\n{s6:?} {e6}");
-        assert_eq!(s6.max_order > 2, raises, "{s6:?}");
-        // At these steps both are tenths of a volt off at the edges, and
-        // which of the two is closer changes with small details of the
-        // step control.
-        assert!(e6 < 1.5 * e2 + 1e-3, "{e6} vs {e2}");
+        let gear = |m: usize| sim(&format!("{deck}.options method=gear maxord={m}\n{tran}\n"));
+        let ((w2, _), (w6, s6)) = (gear(2), gear(6));
+        assert_eq!(s6.max_order, 2, "{s6:?}");
+        assert_eq!(w2.time, w6.time);
+        assert_eq!(w2.signal("v(out)"), w6.signal("v(out)"));
     }
 }
 

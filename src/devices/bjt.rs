@@ -707,7 +707,19 @@ impl Bjt {
         out[B] = new[E] + p * vbe;
         out[C] = out[B] - p * vbc;
         out[SUB] = out[con] + ts * vsub;
+        // ngspice does not limit the voltage between base and internal
+        // collector (VBX).
+        out[BX] = out[C] + (new[BX] - new[C]);
         (out, limited)
+    }
+
+    /// ngspice extrapolates VBE and VBC on the first iteration of a time
+    /// step, but takes VBX and the substrate junction's voltage from the last
+    /// iterate, `present`.
+    pub fn keep_unpredicted(&self, v: &mut [f64; MAX_TERMINALS], present: &[f64; MAX_TERMINALS]) {
+        let (con, _) = self.substrate_side();
+        v[BX] = v[C] + (present[BX] - present[C]);
+        v[SUB] = v[con] + (present[SUB] - present[con]);
     }
 }
 

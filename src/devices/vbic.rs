@@ -27,9 +27,19 @@ const EX: usize = 7;
 
 type D = Dual<7>;
 
+/// The terminals of RCI, RBI and RBP.
+const RESISTORS: [(usize, usize); 3] = [(CX, CI), (BX, BI), (BP, CX)];
+
+/// The voltages across them.
+fn resistors<const N: usize>(v: &[Dual<N>; 7]) -> [Dual<N>; 3] {
+    RESISTORS.map(|(a, b)| v[a] - v[b])
+}
+
 /// The constants of ngspice's generated VBIC code.
 const KB: f64 = 1.380662e-23;
 const QE: f64 = 1.602189e-19;
+/// Smallest resistance a model card can set, ohm.
+const R_MIN: f64 = 0.01;
 
 /// Model parameter names in ngspice's `p[]` order (index 0 is TNOM in
 /// Celsius), with their defaults and aliases.
@@ -185,6 +195,14 @@ impl VbicModel {
                 p[PARAMS.iter().position(|&(k, _)| k == name).unwrap()] = v;
             }
         }
+        // ngspice raises resistances given on the card to at least R_MIN
+        // (`vbicmpar.c`). A zero one would leave its branch open.
+        for name in ["rcx", "rci", "rbx", "rbi", "re", "rs", "rbp"] {
+            let k = PARAMS.iter().position(|&(n, _)| n == name).unwrap();
+            if card.params.iter().any(|(n, _)| n == name) {
+                p[k] = p[k].max(R_MIN);
+            }
+        }
         if p[83] > 0.0 {
             let w = format!(
                 "model '{}': VBIC self-heating (RTH) is not supported; simulated isothermally",
@@ -240,8 +258,8 @@ pub struct Vbic {
 /// Depletion charge of a VBIC junction (normalised), with the optional
 /// reach-through limit `vrt`, `art` of the base-collector junctions.
 #[allow(clippy::too_many_arguments)]
-fn qj(v: D, p: f64, m: f64, aj: f64, fc: f64, vrt: f64, art: f64) -> D {
-    let c = D::cst;
+fn qj<const N: usize>(v: Dual<N>, p: f64, m: f64, aj: f64, fc: f64, vrt: f64, art: f64) -> Dual<N> {
+    let c = Dual::<N>::cst;
     let dv0 = -p * fc;
     if aj <= 0.0 {
         let dvh = v + dv0;
@@ -287,24 +305,24 @@ fn qj(v: D, p: f64, m: f64, aj: f64, fc: f64, vrt: f64, art: f64) -> D {
 }
 
 /// Currents and charges of `vbic_4T_it_cf_fj` (before SCALE).
-struct Branches {
-    ibe: D,
-    ibex: D,
-    itzf: D,
-    itzr: D,
-    ibc: D,
-    ibep: D,
-    irci: D,
-    irbi: D,
-    irbp: D,
-    ibcp: D,
-    iccp: D,
-    qbe: D,
-    qbex: D,
-    qbc: D,
-    qbcx: D,
-    qbep: D,
-    qbcp: D,
+struct Branches<const N: usize> {
+    ibe: Dual<N>,
+    ibex: Dual<N>,
+    itzf: Dual<N>,
+    itzr: Dual<N>,
+    ibc: Dual<N>,
+    ibep: Dual<N>,
+    irci: Dual<N>,
+    irbi: Dual<N>,
+    irbp: Dual<N>,
+    ibcp: Dual<N>,
+    iccp: Dual<N>,
+    qbe: Dual<N>,
+    qbex: Dual<N>,
+    qbc: Dual<N>,
+    qbcx: Dual<N>,
+    qbep: Dual<N>,
+    qbcp: Dual<N>,
 }
 
 impl Vbic {
@@ -394,17 +412,19 @@ impl Vbic {
     }
 
     /// `vbic_4T_it_cf_fj` on internal-frame terminal voltages.
-    fn branches(&self, v: &[D; 7]) -> Branches {
+    /// `[vrci, vrbi, vrbp]` are the voltages across the internal resistors.
+    fn branches<const N: usize>(
+        &self,
+        v: &[Dual<N>; 7],
+        [vrci, vrbi, vrbp]: [Dual<N>; 3],
+    ) -> Branches<N> {
         let p = &self.p;
-        let c = D::cst;
+        let c = Dual::<N>::cst;
         let vbei = v[BI] - v[EI];
         let vbex = v[BX] - v[EI];
         let vbci = v[BI] - v[CI];
         let vbcx = v[BI] - v[CX];
         let vbep = v[BX] - v[BP];
-        let vrci = v[CX] - v[CI];
-        let vrbi = v[BX] - v[BI];
-        let vrbp = v[BP] - v[CX];
         let vbcp = v[SI] - v[BP];
         let vtv = KB * (273.15 + p[0]) / QE;
         let inv = |x: f64| if x > 0.0 { 1.0 / x } else { 0.0 };
@@ -421,7 +441,7 @@ impl Vbic {
         } else {
             c(0.0)
         };
-        let ex = |x: D, n: f64| (x / (n * vtv)).exp();
+        let ex = |x: Dual<N>, n: f64| (x / (n * vtv)).exp();
         let ifi = p[11] * (ex(vbei, p[12]) - 1.0);
         let iri = p[11] * p[94] * (ex(vbci, p[13]) - 1.0);
         let q1z = 1.0 + qdbe * iver + qdbc * ivef;
@@ -444,7 +464,7 @@ impl Vbic {
         };
         // Base-emitter currents, split between BI and BX by WBE, with the
         // breakdown of VBBE.
-        let ibe_of = |vj: D| {
+        let ibe_of = |vj: Dual<N>| {
             let base = p[31] * (ex(vj, p[33]) - 1.0) + p[34] * (ex(vj, p[35]) - 1.0);
             if p[98] > 0.0 {
                 base - p[100] * (((-p[98] - vj) / (p[99] * vtv)).exp() - p[104])
@@ -528,21 +548,74 @@ impl Vbic {
     }
 
     pub fn eval(&self, v: &[f64; MAX_TERMINALS]) -> Eval {
-        let ty = self.model.polarity;
         let x = self.internal(v);
-        let b = self.branches(&x);
+        self.eval_at(&x, resistors(&x), [0.0; 3], false)
+    }
+
+    /// [`Vbic::eval`] for a Newton iteration as ngspice makes it.
+    ///
+    /// The junctions are at the limited voltages `v` but the internal
+    /// resistors at those of the solution, `unlimited`: ngspice limits the
+    /// junction voltages one by one, so that they need not add up to those of
+    /// the resistors. The currents are such that linearised around `v` they
+    /// are those of ngspice's separate branches.
+    ///
+    /// The capacitances leave out those of Qbe and Qbep to Vbci, which
+    /// ngspice has in AC only. The solution does not depend on them, but the
+    /// iterates do.
+    pub fn eval_newton(&self, v: &[f64; MAX_TERMINALS], unlimited: &[f64; MAX_TERMINALS]) -> Eval {
+        if v == unlimited {
+            let x = self.internal(v);
+            return self.eval_at(&x, resistors(&x), [0.0; 3], true);
+        }
+        let ty = self.model.polarity;
+        // Beyond the terminals, one variable for each resistor.
+        let x: [Dual<10>; 7] = std::array::from_fn(|k| Dual::var(k, ty * v[k]));
+        let mut r = resistors(&x);
+        let mut apart = [0.0; 3];
+        for (k, (r, a)) in r.iter_mut().zip(RESISTORS).enumerate() {
+            apart[k] = ty * (unlimited[a.0] - unlimited[a.1]) - r.v;
+            r.v += apart[k];
+            r.d[7 + k] = 1.0;
+        }
+        self.eval_at(&x, r, apart, true)
+    }
+
+    /// Currents and charges at terminal voltages `x` and resistor voltages
+    /// `r`, which are `apart` from those between their terminals; `newton`
+    /// as in [`Vbic::eval_newton`].
+    fn eval_at<const N: usize>(
+        &self,
+        x: &[Dual<N>; 7],
+        r: [Dual<N>; 3],
+        apart: [f64; 3],
+        newton: bool,
+    ) -> Eval {
+        let ty = self.model.polarity;
+        let mut b = self.branches(x, r);
+        if newton {
+            b.qbe.d[CI] = 0.0;
+            b.qbe.d[BI] = -b.qbe.d[EI];
+            b.qbep.d[CI] = 0.0;
+            b.qbep.d[BI] = 0.0;
+        }
         let s = self.scale();
         let mut e = Eval::default();
         // A branch quantity `f` flowing from terminal `a` to `b`.
-        let mut put = |f: D, a: usize, bb: usize, charge: bool| {
+        let mut put = |f: Dual<N>, a: usize, bb: usize, charge: bool| {
             let (out, jac) = if charge {
                 (&mut e.q, &mut e.c)
             } else {
                 (&mut e.i, &mut e.g)
             };
-            out[a] += ty * f.v;
-            out[bb] -= ty * f.v;
-            for (k, d) in f.d.iter().enumerate() {
+            let (terminals, own) = f.d.split_at(7);
+            let mut value = f.v;
+            for (d, a) in own.iter().zip(apart) {
+                value -= d * a;
+            }
+            out[a] += ty * value;
+            out[bb] -= ty * value;
+            for (k, d) in terminals.iter().enumerate() {
                 jac[a][k] += d;
                 jac[bb][k] -= d;
             }
@@ -553,7 +626,7 @@ impl Vbic {
         let vbci = x[BI] - x[CI];
         let vbcx = x[BI] - x[CX];
         let vbep = x[BX] - x[BP];
-        let vrci = x[CX] - x[CI];
+        let vrci = r[0];
         let vbcp = x[SI] - x[BP];
         put(s * b.ibe + g * vbei, BI, EI, false);
         put(s * b.ibex + g * vbex, BX, EI, false);
@@ -590,7 +663,7 @@ impl Vbic {
     /// noise of Ibe and Ibep (`M KFN (|I| / M)^AFN / f^BFN`).
     pub fn noise(&self, v: &[f64; MAX_TERMINALS]) -> Vec<NoiseSource> {
         let x = self.internal(v);
-        let b = self.branches(&x);
+        let b = self.branches(&x, resistors(&x));
         let s = self.scale();
         let kt4 = 4.0 * BOLTZ * self.temp;
         let gmin = GMIN;
@@ -730,5 +803,35 @@ mod tests {
         // Currents sum to zero.
         let sum: f64 = e.i.iter().sum();
         assert!(sum.abs() < 1e-15, "{sum}");
+    }
+
+    #[test]
+    fn newton_evaluation_keeps_the_resistors_unlimited() {
+        let d = device(&[
+            ("rci", 60.0),
+            ("rbi", 40.0),
+            ("rbp", 40.0),
+            ("tf", 1e-10),
+            ("vef", 10.0),
+        ]);
+        let mut v = [0.0; MAX_TERMINALS];
+        (v[BI], v[BX], v[CI], v[CX], v[BP]) = (0.7, 0.71, 0.3, 0.4, 0.5);
+        let (plain, newton) = (d.eval(&v), d.eval_newton(&v, &v));
+        assert_eq!((plain.i, plain.g, plain.q), (newton.i, newton.g, newton.q));
+        // Qbe with TF depends on Vbci, but not for ngspice's Newton.
+        assert!(plain.c[EI][CI] != 0.0 && newton.c[EI][CI] == 0.0);
+
+        // RBP carries Vrbp qbp / RBP: with 0.2 V more across it than `v`
+        // says, its linearised current is taken from there.
+        let mut u = v;
+        u[BP] += 0.2;
+        let limited = d.eval_newton(&v, &u);
+        let into_cx = |e: &Eval| -> f64 {
+            let slope: f64 = (0..7).map(|k| e.g[CX][k] * (u[k] - v[k])).sum();
+            e.i[CX] + slope
+        };
+        assert_eq!(limited.q, plain.q);
+        let (a, b) = (into_cx(&plain), into_cx(&limited));
+        assert!((a - b).abs() < 1e-12 * a.abs().max(1e-3), "{a} {b}");
     }
 }

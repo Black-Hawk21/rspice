@@ -90,8 +90,18 @@ fn control(ctrl: SwitchCtrl, branch: &[Option<usize>], x: &[f64]) -> f64 {
     }
 }
 
-/// `swload.c`'s state decision.
-fn next_state(mode: FirstMode, m: &SwitchModel, on: bool, v: f64, old: u8, prev: u8) -> u8 {
+/// The state decision of `swload.c`, and with `current` that of `cswload.c`,
+/// which differs inside the hysteresis band. `old` is the state at the last
+/// iteration and `prev` the one at the last accepted point.
+fn next_state(
+    mode: FirstMode,
+    m: &SwitchModel,
+    on: bool,
+    current: bool,
+    v: f64,
+    old: u8,
+    prev: u8,
+) -> u8 {
     let (vt, vh) = (m.threshold, m.hysteresis);
     match mode {
         FirstMode::Init => {
@@ -108,7 +118,11 @@ fn next_state(mode: FirstMode, m: &SwitchModel, on: bool, v: f64, old: u8, prev:
             }
         }
         FirstMode::Float | FirstMode::Pred => {
-            let keep = if mode == FirstMode::Float { old } else { prev };
+            let keep = if mode == FirstMode::Float && !current {
+                old
+            } else {
+                prev
+            };
             if vh > 0.0 {
                 if v > vt + vh {
                     REALLY_ON
@@ -123,7 +137,7 @@ fn next_state(mode: FirstMode, m: &SwitchModel, on: bool, v: f64, old: u8, prev:
                 REALLY_OFF
             } else if prev == HYST_ON || prev == HYST_OFF {
                 prev
-            } else if mode == FirstMode::Float {
+            } else if mode == FirstMode::Float || current {
                 if prev == REALLY_ON {
                     HYST_OFF
                 } else {
@@ -159,7 +173,8 @@ pub fn stamp_newton(
             continue;
         };
         let v = control(ctrl, branch, x);
-        let s = next_state(mode, &model, on, v, sw.s0[idx], sw.s1[idx]);
+        let current = matches!(ctrl, SwitchCtrl::Current(_));
+        let s = next_state(mode, &model, on, current, v, sw.s0[idx], sw.s1[idx]);
         if mode == FirstMode::Float && s != sw.s0[idx] {
             changed = true;
         }
@@ -198,7 +213,7 @@ pub fn small_signal_conductance(
         return 0.0;
     };
     let v = control(ctrl, branch, op);
-    let s = next_state(FirstMode::Init, &model, on, v, 0, 0);
+    let s = next_state(FirstMode::Init, &model, on, false, v, 0, 0);
     if is_on(s) {
         model.gon
     } else {

@@ -348,6 +348,13 @@ pub struct Vdmos {
     pub rq: f64,
 }
 
+/// Put back the external drain and source, whose voltage the resistance of
+/// the quasi-saturation model follows: ngspice does not extrapolate it.
+pub fn keep_unpredicted(v: &mut [f64; MAX_TERMINALS], present: &[f64; MAX_TERMINALS]) {
+    v[DX] = present[DX];
+    v[SX] = present[SX];
+}
+
 impl Vdmos {
     /// The device as its card gives it: the input of [`Vdmos::at_temp`].
     pub fn nominal(model: VdmosModel, m: f64) -> Vdmos {
@@ -417,7 +424,32 @@ impl Vdmos {
         } else {
             betap * vdss * (vgst - 0.5 * vdss)
         };
-        cd * mode
+        if normal {
+            return cd;
+        }
+        // In reverse mode ngspice's gm and gds leave out that LAMBDA and THETA
+        // see the raw voltages: `cd` is taken to depend on `vgd` through gm
+        // and on `-vds` through gds. That is slightly inexact, but it decides
+        // the path of the Newton iteration.
+        let (t0, t1) = (1.0 + md.lambda * vds.v, 1.0 + md.theta * vgs.v);
+        let beta = self.beta * t0 / t1;
+        let dbeta_g = -self.beta * md.theta * t0 / (t1 * t1);
+        let dbeta_d = self.beta * md.lambda / t1;
+        let (v, s) = (vgst.v, vdss.v);
+        let dv = 1.0 / (1.0 + (-x.v).exp());
+        let (gm, gds) = if v <= s {
+            (beta * v * dv + 0.5 * dbeta_g * v * v, 0.5 * dbeta_d * v * v)
+        } else {
+            let a = v - 0.5 * s;
+            (
+                beta * s * dv + s * dbeta_g * a,
+                s * dbeta_d * a + beta * md.mtriode * a - 0.5 * s * beta * md.mtriode,
+            )
+        };
+        Dual {
+            v: -cd.v,
+            d: [-gm, gds + gm],
+        }
     }
 
     /// Drain conductance at the external drain-source voltage `vdsn`

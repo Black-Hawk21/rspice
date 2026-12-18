@@ -33,7 +33,7 @@ pub struct Loads {
     /// The terminal voltages of every device (after limiting).
     pub devices: Vec<[f64; MAX_TERMINALS]>,
     /// The unknowns, from which linear elements take their voltages and
-    /// currents (of the last converged iteration).
+    /// currents (ngspice's `CKTrhsOld`).
     pub x: Vec<f64>,
 }
 
@@ -85,18 +85,41 @@ fn same_to_round_off(a: &[f64], b: &[f64]) -> bool {
     a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1e-12 * scale)
 }
 
-/// Whether `d` has gate capacitances of the Meyer kind, whose charge
-/// depends on the path taken and not only on the present voltages.
-pub fn has_meyer(d: &Device) -> bool {
-    matches!(d.kind, DeviceKind::Mosfet(_) | DeviceKind::Vdmos(_))
+/// Currents and conductances of one device at its last evaluation.
+#[derive(Clone, Copy, Default)]
+struct Evaluated {
+    v: [f64; MAX_TERMINALS],
+    i: [f64; MAX_TERMINALS],
+    g: Mat,
 }
 
-/// Whether `d` carries its state from its last evaluation to the next time
-/// point ([`charge_history`]): the MOSFETs, levels 1, 2, 3, 6 and 9.
-/// (ngspice does this for every device; the others here start from the
-/// converged solution.)
-fn keeps_last_load(d: &Device) -> bool {
-    matches!(d.kind, DeviceKind::Mosfet(_))
+/// The convergence test JFETs make on their own in ngspice (`jfetload.c`):
+/// the currents into the given terminals, now `i` (with the capacitive part),
+/// must be what the last linearisation predicted for the new voltages `v`
+/// (before limiting). The same test of the other devices has no effect in
+/// ngspice 42, where `NIiter` ignores its result or `NEWCONV` leaves it out.
+fn currents_settled(
+    c: &Circuit,
+    terminals: [usize; 2],
+    last: &Evaluated,
+    v: &[f64; MAX_TERMINALS],
+    i: &[f64; MAX_TERMINALS],
+) -> bool {
+    let opt = &c.options;
+    terminals.iter().all(|&t| {
+        let change: f64 = (0..MAX_TERMINALS)
+            .map(|u| last.g[t][u] * (v[u] - last.v[u]))
+            .sum();
+        let predicted = last.i[t] + change;
+        let tol = opt.reltol * predicted.abs().max(i[t].abs()) + opt.abstol;
+        (predicted - i[t]).abs() < tol
+    })
+}
+
+/// Whether `d` has gate capacitances of the Meyer kind, whose charge
+/// depends on the path taken and not only on the present voltages.
+fn has_meyer(d: &Device) -> bool {
+    matches!(d.kind, DeviceKind::Mosfet(_) | DeviceKind::Vdmos(_))
 }
 
 /// How charges are treated: ignored (DC) or integrated over a step.
@@ -203,7 +226,7 @@ fn cap_currents(
 /// (`Integration::Dc`, no current) or the state after an accepted step.
 ///
 /// `loads` are the voltages each device was last evaluated at
-/// ([`newton`]). MOSFETs keep their state from
+/// ([`newton`]). The devices keep their state from
 /// there, as ngspice does, and not from `x`, the solution of that last
 /// linear system: where Meyer capacitances are all a node has, the two can
 /// lie on different sides of a jump of the capacitance, and the next time
@@ -219,8 +242,8 @@ pub fn charge_history(
         .enumerate()
         .map(|(k, d)| {
             let v = match loads {
-                Some(l) if keeps_last_load(d) => l.devices[k],
-                _ => terminal_voltages(d, x),
+                Some(l) => l.devices[k],
+                None => terminal_voltages(d, x),
             };
             let e = d.eval(&v);
             let excess = match (d.excess_phase(), integ) {
@@ -385,58 +408,44 @@ fn newton_counted(
         }
     }
     if let Integration::Tran { hist, .. } = integ {
-        for ((l, d), h) in last.iter_mut().zip(&c.devices).zip(hist) {
-            if keeps_last_load(d) {
-                *l = Some(h.v);
-            }
+        for (l, h) in last.iter_mut().zip(hist) {
+            *l = Some(h.v);
         }
     }
     let branch = Layout::new(c, &[]).branch;
     let mut two_back: Option<Vec<f64>> = None;
-    for iter in 0..max_iter {
+    let mut evaluated = vec![Evaluated::default(); c.devices.len()];
+    for iter in 0..=max_iter {
         *iters += 1;
+        loads.x.clone_from(x);
         let mut m = a.clone();
         let mut rhs = b.to_vec();
         let mut limited_any = false;
         crate::devices::behavioral::stamp_newton(c, &branch, x, integ.time(), &mut m, &mut rhs)
             .map_err(|_| NrFailure::NoConvergence)?;
-        let mode = if iter == 0 {
+        let mode = if iter == 0 || phase != Phase::Float {
             first_mode
         } else {
             FirstMode::Float
         };
-        // Switches read the control at ngspice's `CKTrhsOld`: on the first
-        // iteration of a time point that is the last accepted solution, not
-        // the extrapolated starting guess.
-        let x_sw = match (iter, integ) {
-            (0, Integration::Tran { prev, .. }) => prev,
-            _ => x,
-        };
-        limited_any |= crate::devices::switch::stamp_newton(c, &branch, x_sw, sw, mode, &mut m);
+        limited_any |= crate::devices::switch::stamp_newton(c, &branch, x, sw, mode, &mut m);
         for (k, d) in c.devices.iter().enumerate() {
-            // ngspice's MODEINITPRED: MOSFETs extrapolate their own last
-            // two voltages, which are not exactly those of the solution.
-            let v = match integ {
-                Integration::Tran { hist, xfact, .. } if iter == 0 && keeps_last_load(d) => {
-                    let h = &hist[k];
-                    let mut v = h.v;
-                    for (v, p) in v.iter_mut().zip(h.v_prev) {
-                        *v = (1.0 + xfact) * *v - xfact * p;
-                    }
-                    v
-                }
-                _ => terminal_voltages(d, x),
-            };
+            // ngspice's MODEINITPRED: devices extrapolate their own last two
+            // voltages, which are not exactly those of the solution.
+            let mut v = terminal_voltages(d, x);
+            if let (0, Integration::Tran { hist, xfact, .. }) = (iter, integ) {
+                v = d.predict(&hist[k].v, &hist[k].v_prev, xfact, &v);
+            }
             let (vl, limited) = if d.off && phase != Phase::Float {
                 ([0.0; MAX_TERMINALS], false)
             } else {
-                let evaluated = (!fresh || iter > 0).then_some(loads.devices[k]);
-                d.limit(v, last[k], evaluated)
+                let at = (!fresh || iter > 0).then_some(loads.devices[k]);
+                d.limit(v, last[k], at)
             };
             last[k] = Some(vl);
             loads.devices[k] = vl;
             limited_any |= limited;
-            let mut e = d.eval(&vl);
+            let mut e = d.eval_newton(&vl, if limited { &v } else { &vl });
             if let (
                 Some(q),
                 Integration::Tran {
@@ -481,7 +490,7 @@ fn newton_counted(
                         let pred = (1.0 + xfact) * h.qlte[s] - xfact * h.qlte_prev[s];
                         q[a] += pred - now[s];
                         q[b] -= pred - now[s];
-                        if first && keeps_last_load(d) {
+                        if first {
                             // MODEINITTRAN: no gate capacitances yet.
                             let current = alpha * pred + slot_ih[k][s];
                             i[a] -= current;
@@ -499,6 +508,11 @@ fn newton_counted(
                     }
                 }
             }
+            if let DeviceKind::Jfet(_) = d.kind {
+                // Drain and gate.
+                limited_any |= !currents_settled(c, [0, 1], &evaluated[k], &v, &i);
+                evaluated[k] = Evaluated { v: vl, i, g };
+            }
             for (t, &nt) in d.nodes.iter().enumerate() {
                 let Some(r) = Layout::row(nt) else { continue };
                 let mut constant = i[t];
@@ -510,6 +524,11 @@ fn newton_counted(
                 }
                 rhs[r] -= constant;
             }
+        }
+        if iter == max_iter {
+            // ngspice gives up only after evaluating the circuit once more,
+            // which is where the next attempt starts from.
+            return Err(NrFailure::NoConvergence);
         }
         if gshunt > 0.0 {
             for r in 0..nodes {
@@ -571,7 +590,6 @@ fn newton_counted(
                         ipass = false;
                         continue;
                     }
-                    loads.x = two_back.unwrap_or_default();
                     return Ok(());
                 }
                 ipass = false;

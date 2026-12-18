@@ -176,7 +176,9 @@ pub(super) fn accept(
 /// present time (a breakpoint within 3 ulps of it is ignored); breakpoints at
 /// or beyond `tstop` are not needed.
 pub(super) fn set_break(bps: &mut Vec<f64>, time: f64, now: f64, min_break: f64, tstop: f64) {
-    if time <= now * (1.0 + 3.0 * f64::EPSILON) || time >= tstop {
+    // `AlmostEqualUlps(time, now, 3)`, for positive times.
+    let ignored = time.to_bits() <= now.to_bits() + 3;
+    if time <= now || ignored || time >= tstop {
         return;
     }
     for i in 0..bps.len() {

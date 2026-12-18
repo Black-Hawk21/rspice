@@ -18,10 +18,10 @@ written. Ordered roughly from least to most work.
 
 **Known differences from ngspice still open** (details under "Known model
 gaps" at the end)
-- Diodes with transit time: reverse-recovery ringing into an inductor
-  differs by ~1% (trapezoidal ringing phase).
-- Transients with BJTs or diodes: up to 0.3% at default RELTOL (ngspice keeps
-  the charges of its second-to-last Newton iterate).
+- Coarse steps after a whole pulse: where the last corner of a pulse comes
+  out one unit in the last place early or late, ngspice takes a different
+  step from there, and so may rspice (about 4% of random decks; not fixable,
+  see the next section).
 - `T` lines into ringing nonlinear loads: breakpoints can differ (<0.5%).
 - LTRA `trytocompact`: rspice's own test for droppable points (ngspice's
   lets errors grow without limit); error on lossy RLC lines still grows
@@ -34,6 +34,46 @@ VBIC Qbcx stamp (QCO with GAMM); `.disto` 2f1-f2 of MOS levels 1-3; `.disto`
 includes devices ngspice treats as linear (BSIM3, VBIC, MOS6); LTRA RLC
 convolution (two errors fixed); diode RS noise (ngspice scales by AREA
 twice); `.sens` with `U` lines.
+
+## All other devices at coarse steps (18 Dec 2026, third round)
+
+What the two rounds below did for MOSFET levels 1, 2, 3, 6 and 9 now holds
+for diodes, BJTs, VBIC, JFETs, VDMOS, BSIM3, behavioural sources and
+switches. On 1302 random runs with one switching edge (all these devices,
+trapezoidal and Gear, three values of TMAX up to TSTOP) rspice takes ngspice
+42's time points every time and stays within 0.22% of the swing. Before,
+diode and BJT circuits were typically 1-5% off, and up to half the swing.
+
+- Every device keeps its voltages and charges from its last evaluation, and
+  starts a step by extrapolating its own last two voltages. The voltages
+  ngspice does not extrapolate are left alone: of a BJT the base before RB
+  and the substrate, of a VDMOS the external drain and source. Switches and
+  behavioural sources start from the last iterate (`CKTrhsOld`).
+- A step that does not converge evaluates the circuit once more before it is
+  given up, and the next attempt starts from there.
+- BJT: the substrate charge is checked for truncation error too.
+- Diode: `DEVpnjlim` also works on the breakdown branch (BV).
+- JFET: its own convergence test on the drain and gate currents
+  (`jfetload.c`) does count, unlike those of the other devices.
+- VDMOS in reverse mode: ngspice's hand-written derivatives.
+- VBIC: RCI, RBI and RBP stay at their unlimited voltages while the
+  junctions are limited, and the transient matrix leaves out how Qbe and Qbep
+  depend on Vbci, as in ngspice. **Bug fixed on the way:** with `RCI=0` or
+  `RBI=0` on the card the transistor never conducted; like ngspice, rspice
+  now raises resistances given on a VBIC card to at least 0.01 ohm.
+- Current-controlled switches inside the hysteresis band return to the state
+  of the last accepted point (`cswload.c`), not of the last iteration.
+- `method=gear` with `maxord` above 2 stays at order 2 in every circuit with
+  devices, as ngspice does in all circuits. Higher orders took fewer steps
+  but were less accurate (rectifier: 0.0024 V against 0.0014 V at
+  RELTOL=1e-5). Linear circuits still use them.
+
+What cannot be matched: the time of a pulse corner that is reached after
+many free steps depends on the last bit of their sum. ngspice compares such
+times almost exactly, so one unit in the last place decides whether it sets
+the next breakpoint. With whole pulses and TMAX far above the edges 47 of
+1302 random runs part ways there; the difference is a few percent, more in
+circuits that ring. With TMAX near the edge time it has no effect.
 
 ## MOSFET circuits under Gear and at coarse steps (18 Dec 2026, second round)
 
@@ -62,9 +102,6 @@ TSTOP and with both methods, and the waveforms agree within 0.1%. Causes:
   the higher orders brought no gain (rms error 0.72% of the swing at
   `maxord=4`, 0.73% at 2, against a fine-step reference, with as many time
   points). Other circuits still use orders up to `maxord`.
-
-Transients with diodes and BJTs still take their junction charges from the
-solution, see the list above.
 
 ## MOSFETs sharing a drain without other capacitance (18 Dec 2026)
 
@@ -109,9 +146,9 @@ iterate.
   from the last two accepted points; no truncation-error check). In `.ac`,
   `.noise` and AC `.sens` the transport transconductance is multiplied by
   `exp(-jw delay)`, and `.disto` delays the voltage that drives the forward
-  current. `.pz` leaves the delay out, as ngspice does. At default
-  tolerances very fast BJT edges differ by about 1%, with and without PTF
-  (the second-to-last-iterate difference above); with tight ones by 1e-6.
+  current. `.pz` leaves the delay out, as ngspice does. (At default
+  tolerances very fast BJT edges differed by about 1%, with and without PTF,
+  until the third round of 18 Dec.)
 - `.sens` lists the parameters of BSIM3, VBIC and VDMOS. Values are those
   the model uses, defaults included. Left out, unlike in ngspice: model
   selectors, SOA limits, binning ranges, self-heating parameters, and the
@@ -380,10 +417,8 @@ results; **port** = translate ngspice's C (BSD-3, attribution kept in the file).
 - BSIM3: `NQSMOD=1`, `ACM>0`.
 - `T` lines into ringing nonlinear loads: the slope-change breakpoint test fires on 1e-10 V noise, so breakpoints can differ from ngspice (seen <0.5%).
 - Noise of the new elements (controlled sources are noiseless in ngspice too; switches have thermal noise of their resistance).
-- Transients with BJTs or diodes differ from ngspice by up to 0.3% at the default RELTOL: ngspice keeps the charges of its second-to-last Newton iterate, rspice those of the converged solution (it is within 1e-6 of the RELTOL=1e-6 result). With tight tolerances both agree to about 1e-6.
 - `.sens`: AC values differ from ngspice 42's, which are wrong.
 - VDMOS, VBIC: no self-heating. ngspice's own VBIC transients with QCO and GAMM depend on the time step (its Qbcx stamp bug); rspice's do not.
-- Plain diodes with transit time: reverse-recovery ringing into an inductor differs from ngspice by about 1% (trapezoidal ringing phase).
 
 **Fixed since first listed** (kept as history):
 - BJT: ngspice 42 also puts GMIN across the substrate junction (internal collector to ground for a 3-terminal BJT); rspice had no substrate node, so a large `.options gmin` changed the collector current slightly differently (0.5 uA at GMIN = 1e-7 and 5 V). *Fixed 15 Dec: substrate node and junction with GMIN.*
@@ -392,5 +427,8 @@ results; **port** = translate ngspice's C (BSD-3, attribution kept in the file).
 - A MOSFET whose drain node has no capacitance other than its own Meyer gate-drain capacitance (a resistor-loaded switch with no load capacitor) could differ from ngspice by several percent at the switching edges (levels 1 and 2 alike). *Fixed 15 Dec (100-iteration floor, Meyer charge prediction, ngspice 42's `DEVqmeyer`); two such devices on one node still differed then.*
 - Two MOSFETs sharing a drain node whose only capacitance is their Meyer gate-drain capacitance could converge to a different transient than ngspice. *Fixed 18 Dec, see the section at the top.*
 - MOSFET levels 1/3 with Meyer capacitances differed from ngspice under `method=gear` and at coarse steps. *Fixed 18 Dec, see the section at the top.*
+- Transients with BJTs or diodes differed from ngspice by up to 0.3% at the default RELTOL and TMAX, and by much more at coarse steps: ngspice keeps the charges of its second-to-last Newton iterate. *Fixed 18 Dec, see the section at the top.*
+- Plain diodes with transit time: reverse-recovery ringing into an inductor differed from ngspice by about 1%. *Fixed 18 Dec, see the section at the top.*
+- VBIC with `RCI=0` or `RBI=0` never conducted. *Fixed 18 Dec.*
 - BJT: `M=` was not supported. *Fixed 17 Dec.*
 - Uniform RC line `U` was missing (row 20). *Fixed 17 Dec.*
